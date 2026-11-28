@@ -8,7 +8,7 @@ export type Intake = {
 } & (
   { kind: 'start'; actor: string; title: string; text: string }
   | { kind: 'command'; actor: string; thread: 'issue' | 'pull'; mode: 'answer' | 'revise' | 'retry'; text: string; turn: string | null }
-  | { kind: 'merge'; branch: string; base: string; head: string }
+  | { kind: 'merge' | 'closed'; branch: string; base: string; head: string }
 );
 
 export function verifyWebhook(raw: Buffer, signature: string | undefined, secret: string): boolean {
@@ -23,9 +23,9 @@ const envelope = z.object({
   installation: z.object({ id: positiveId }),
 });
 const humanSender = z.object({ sender: z.object({ login, type: z.literal('User') }) });
-const mergeEvent = z.object({
+const closedEvent = z.object({
   number: positiveId,
-  pull_request: z.object({ number: positiveId, state: z.literal('closed'), merged: z.literal(true),
+  pull_request: z.object({ number: positiveId, state: z.literal('closed'), merged: z.boolean(),
     head: z.object({ ref: z.string().regex(/^devbot\/issue-[1-9][0-9]{0,15}$/), repo: repoIdentity, sha }),
     base: z.object({ ref: baseBranch, repo: repoIdentity }),
   }),
@@ -60,13 +60,13 @@ export function takeEvent(event: string | undefined, payload: unknown, config: G
   if (!repo) return null;
   const binding = { repo: repo.name, repoId: repo.id, installation: repo.installation, route: repo.route };
   if (event === 'pull_request' && action === 'closed') {
-    const merge = mergeEvent.safeParse(payload);
-    if (!merge.success) return null;
-    const { number, pull_request: pr } = merge.data;
+    const closed = closedEvent.safeParse(payload);
+    if (!closed.success) return null;
+    const { number, pull_request: pr } = closed.data;
     if (pr.number !== number || [pr.head, pr.base].some((ref) =>
       ref.repo.id !== repo.id || ref.repo.full_name !== repo.name)) return null;
     // Merge queues and other GitHub automation may be the sender; this is just a signal to verify with GitHub.
-    return { ...binding, key: `delivery:${delivery}`, kind: 'merge', number, branch: pr.head.ref, base: pr.base.ref, head: pr.head.sha };
+    return { ...binding, key: `delivery:${delivery}`, kind: pr.merged ? 'merge' : 'closed', number, branch: pr.head.ref, base: pr.base.ref, head: pr.head.sha };
   }
   const sender = humanSender.safeParse(payload);
   if (!sender.success) return null;

@@ -43,6 +43,7 @@ export class FakeGitHub implements GitHub {
   comparisons = new Map<string, boolean>();
   issues = new Map<number, boolean>([[7, true], [8, true], [9, true]]);
   pullMap = new Map<number, Pull>();
+  developmentLinks = new Set<string>();
   comments = new Map<string, string>();
   commits = new Map<string, { expected: string; message: string; changes: Change[] }>();
   writes: string[] = [];
@@ -93,6 +94,9 @@ export class FakeGitHub implements GitHub {
       head: this.refs.get(branch)!, body, author: config.botLogin });
     this.writes.push('create-pull');
     if (this.ambiguousPull) { this.ambiguousPull = false; throw Error('connection lost after PR create'); }
+  }
+  async ensureDevelopmentLink(repo: Repository, issue: number, pull: Pull, current: () => boolean) {
+    if (current()) this.developmentLinks.add(`${repo.name}#${issue}:${pull.number}`);
   }
   async comment(_repo: Repository, issue: number, marker: string, body: string) {
     if (this.commentError) throw Error('GitHub comment unavailable');

@@ -36,6 +36,7 @@ export interface GitHub {
   pulls(repo: Repository, branch: string): Promise<Pull[]>;
   pull(repo: Repository, number: number): Promise<Pull | null>;
   createPull(repo: Repository, branch: string, base: string, title: string, body: string): Promise<void>;
+  ensureDevelopmentLink(repo: Repository, issue: number, pull: Pull, current: () => boolean): Promise<void>;
   comment(repo: Repository, issue: number, marker: string, message: string, since: number): Promise<void>;
   closeIssue(repo: Repository, issue: number): Promise<void>;
   setIssueStatus(repo: Repository, issue: number, status: IssueStatus, current: () => boolean): Promise<IssueStatusResult>;
@@ -70,6 +71,11 @@ const linkedProjectsQuery = `query($owner:String!,$repo:String!,$issue:Int!,$aft
     } }
   } }
 }`;
+// Read the actual closing-reference edge (manual or keyword), not a timeline cross-reference.
+const linkedIssueFields = `id number repository { databaseId }
+  closedByPullRequestsReferences(first:100) { nodes { id } pageInfo { hasNextPage } }`;
+type LinkedIssue = { id: string; number: number; repository: { databaseId: number };
+  closedByPullRequestsReferences: { nodes: { id: string }[]; pageInfo: { hasNextPage: boolean } } };
 type ProjectItem = {
   id: string; fieldValueByName: { optionId?: string } | null;
   project: { id: string; number: number; field: { id?: string; options?: { id: string; name: string }[] } | null };
@@ -98,9 +104,13 @@ type PullResponse = {
 
 function normalizePull(p: PullResponse): Pull {
   if (p.state !== 'open' && p.state !== 'closed') throw new GitHubError(502);
+  const dated = typeof p.merged_at === 'string' && Number.isFinite(Date.parse(p.merged_at));
+  if ((p.merged !== undefined && typeof p.merged !== 'boolean') || (p.merged_at != null && !dated)
+    || (p.merged !== undefined && p.merged_at !== undefined && p.merged !== dated)
+    || (p.state === 'closed' && p.merged === undefined && p.merged_at === undefined)) throw new GitHubError(502);
   return {
     number: positiveId.parse(p.number), open: p.state === 'open',
-    merged: p.merged === true || (p.merged === undefined && typeof p.merged_at === 'string' && Number.isFinite(Date.parse(p.merged_at))),
+    merged: p.merged ?? dated,
     branch: p.head.ref, base: p.base.ref, headRepo: p.head.repo?.full_name.toLowerCase() ?? '',
     baseRepo: p.base.repo?.full_name.toLowerCase() ?? '', head: sha.parse(p.head.sha),
     headRepoId: p.head.repo ? positiveId.parse(p.head.repo.id) : null,
@@ -277,6 +287,45 @@ export class GitHubApp implements GitHub {
   }
   async createPull(repo: Repository, branch: string, base: string, title: string, body: string) {
     await this.repo(repo, '/pulls', 'POST', { head: branch, base, title, body, maintainer_can_modify: false });
+  }
+  async ensureDevelopmentLink(repo: Repository, issue: number, pull: Pull, current: () => boolean) {
+    const token = await this.token(repo);
+    const graph = async <T>(query: string, variables: object) => {
+      const r = await this.request<GraphResult<T>>('/graphql', token, 'POST', { query, variables });
+      const error = graphError(r);
+      if (error) throw error;
+      return r.data;
+    };
+    const linked = (i: LinkedIssue | undefined, pullId: string) => {
+      const edges = i?.closedByPullRequestsReferences;
+      if (i?.number !== issue || i.repository?.databaseId !== repo.id || typeof i.id !== 'string' || !i.id
+        || !Array.isArray(edges?.nodes) || !edges.nodes.every((n) => typeof n?.id === 'string' && n.id)
+        || typeof edges.pageInfo?.hasNextPage !== 'boolean') throw new GitHubError(502);
+      if (edges.nodes.some((n) => n.id === pullId)) return true;
+      if (edges.pageInfo.hasNextPage) throw new GitHubError(409); // absence not established
+      return false;
+    };
+    try {
+      const [owner, name] = repo.name.split('/');
+      const data = await graph<{ repository: { databaseId: number; issue: LinkedIssue;
+        pullRequest: { id: string; number: number; state: string; headRefOid: string; baseRefName: string } } }>(
+        `query($owner:String!,$name:String!,$issue:Int!,$pull:Int!) { repository(owner:$owner,name:$name) { databaseId
+          issue(number:$issue) { ${linkedIssueFields} }
+          pullRequest(number:$pull) { id number state headRefOid baseRefName }
+        } }`, { owner, name, issue, pull: pull.number });
+      const r = data?.repository, pr = r?.pullRequest;
+      if (r?.databaseId !== repo.id || pr?.number !== pull.number || typeof pr.id !== 'string' || !pr.id
+        || pr.state !== 'OPEN' || pr.headRefOid !== pull.head || pr.baseRefName !== pull.base) throw new GitHubError(409);
+      if (linked(r.issue, pr.id) || !current()) return;
+      const result = await graph<{ addCloseIssueReferences: { issue: LinkedIssue } }>(
+        `mutation($input:AddCloseIssueReferencesInput!) { addCloseIssueReferences(input:$input) { issue { ${linkedIssueFields} } } }`,
+        { input: { issueId: r.issue.id, pullRequestIds: [pr.id] } });
+      const after = result?.addCloseIssueReferences?.issue;
+      if (after?.id !== r.issue.id || !linked(after, pr.id)) throw new GitHubError(502);
+    } catch (error) {
+      if (error instanceof GitHubError && error.status === 401) this.tokens.delete(repo.id);
+      throw error;
+    }
   }
   async comment(repo: Repository, issue: number, marker: string, message: string, since: number) {
     const route = `/issues/${issue}/comments`;

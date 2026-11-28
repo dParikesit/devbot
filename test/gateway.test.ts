@@ -198,6 +198,8 @@ test('one SQLite-backed session survives a clarification restart, reconciles amb
   await engine.tick();
   assert.equal(store.get(key)?.stage, 'published');
   assert.equal(gh.issues.get(7), true);
+  await engine.tickIssueEffects();
+  assert.deepEqual([...gh.developmentLinks], [`${repo.name}#7:100`], 'recovered PR creation gets the native link');
   assert.ok(gh.writes.indexOf('create-pull') < gh.writes.indexOf('link-7'));
   assert.ok(!gh.writes.includes('close-7'));
   intake(engine, 'issue_comment', comment(12, '@my-devbot[bot] revise Add a second seat.', 100, true, human('writer')), 'revision');
@@ -789,6 +791,11 @@ test('native and Project status follow queue, binding and verified PR across cla
   assert.match(gh.pullMap.get(100)!.body, /https:\/\/github\.com\/orion\/rocket\/issues\/7/);
   assert.doesNotMatch(gh.pullMap.get(100)!.body, /(?:fixes|closes)/i);
   await engine.tickIssueEffects();
+  assert.deepEqual([...gh.developmentLinks], [`${repo.name}#7:100`], 'title/body references did not choose the issue');
+  const pr = gh.pullMap.get(100)!;
+  pr.body += '\n\nHuman review notes mentioning #9.\r\n';
+  const annotated = pr.body;
+  gh.developmentLinks.clear(); // existing PR without the link (e.g. a pre-upgrade publication)
   assert.deepEqual(observed(), ['todo', 'inProgress', 'todo', 'inProgress', 'inReview']);
   intake(engine, 'issue_comment', comment(101, '@my-devbot revise Change it.', 100, true), 'status-revision');
   await engine.tick();
@@ -808,7 +815,55 @@ test('native and Project status follow queue, binding and verified PR across cla
   assert.deepEqual(gh.statuses.at(-1), [repo.name, 7, 'inReview']);
   assert.deepEqual(gh.projectStatuses, gh.statuses);
   assert.equal(gh.pullMap.size, 1);
+  assert.deepEqual([...gh.developmentLinks], [`${repo.name}#7:100`]);
+  assert.equal(gh.pullMap.get(100)!.body, annotated);
   assert.equal(gh.issues.get(7), true);
+});
+
+test('Development link retries survive restart, stay scoped to the verified PR and do not block publication or status', async (t) => {
+  const db = path.join(temp('development', t), 'gateway.sqlite'), gh = new FakeGitHub(), time = clock();
+  let store = new Store(db);
+  t.after(() => store.close());
+  const make = () => new Engine(store, config, gh, time.now, () => {});
+  let engine = make();
+  intake(engine, 'issues', tag(8), 'link-8');
+  await engine.tick();
+  quickReady(engine, (await engine.next())!);
+  await engine.tick();
+  const published = gh.pullMap.get(100)!;
+  gh.pullMap.set(100, { ...published, body: 'Human PR, no ownership marker' });
+  await engine.tickIssueEffects();
+  assert.equal(store.get(`${repo.name}:8`)?.stage, 'published');
+  assert.deepEqual(gh.statuses, [[repo.name, 8, 'inReview']]);
+  assert.deepEqual(gh.projectStatuses, gh.statuses);
+  assert.equal(gh.developmentLinks.size, 0);
+  store.close(); store = new Store(db); engine = make();
+  for (const wrong of [{ number: 101 }, { headRepoId: repo.id + 1 }, { head: rootSha }, { base: 'other' }]) {
+    gh.pullMap.set(100, { ...published, ...wrong });
+    time.progress(); await engine.tickIssueEffects();
+    assert.equal(gh.developmentLinks.size, 0);
+  }
+  gh.pullMap.set(100, published);
+  time.progress(); await engine.tickIssueEffects();
+  assert.deepEqual([...gh.developmentLinks], [`${repo.name}#8:100`]);
+  assert.equal(gh.commits.size, 1);
+});
+
+test('an unmerged close of a natively linked PR never completes its issue or Project', async (t) => {
+  const store = new Store(':memory:'), gh = new FakeGitHub();
+  t.after(() => store.close());
+  const engine = new Engine(store, config, gh, clock().now);
+  intake(engine, 'issues', tag(), 'link-before-close');
+  await engine.tick(); quickReady(engine, (await engine.next())!); await engine.tick();
+  await engine.tickIssueEffects();
+  assert.deepEqual([...gh.developmentLinks], [`${repo.name}#7:100`]);
+  const pr = gh.pullMap.get(100)!;
+  pr.open = false;
+  intake(engine, 'pull_request', mergedHook(pr), 'closed-not-merged');
+  await engine.tick(); await engine.tickIssueEffects();
+  assert.equal(gh.issues.get(7), true);
+  assert.ok(!gh.writes.includes('close-7'));
+  assert.ok(!gh.projectStatuses.some(([, , status]) => status === 'done'));
 });
 
 test('status retries survive restart; an old in-flight read cannot regress review or block publication', async (t) => {
@@ -874,6 +929,9 @@ test('default and staging issues close only for an authorized, verified merge an
     await engine.tick();
     quickReady(engine, (await engine.next())!);
     await engine.tick();
+    await engine.tickIssueEffects();
+    assert.deepEqual([...gh.developmentLinks], [`${repo.name}#7:100`]);
+    assert.equal(gh.pullMap.get(100)?.base, base);
     assert.equal(gh.issues.get(7), true);
     const { server, at } = await listening(engine);
     t.after(() => server.close());
@@ -887,7 +945,9 @@ test('default and staging issues close only for an authorized, verified merge an
     const exact = { ...gh.pullMap.get(100)!, merged: true, open: false };
     const valid = mergedHook(exact);
     assert.equal((await hook(valid, 'forged', `sha256=${'0'.repeat(64)}`)).status, 401);
-    assert.deepEqual(await (await hook(mergedHook({ ...exact, merged: false }), 'unmerged')).json(), { status: 'ignored' });
+    assert.deepEqual(await (await hook(mergedHook({ ...exact, merged: false }), 'unmerged')).json(), { status: 'accepted' });
+    await engine.tick();
+    assert.equal(await engine.nextCleanup(scope.instance), null, 'still open at GitHub');
     assert.deepEqual(await (await hook(mergedHook({ ...exact, headRepoId: 46 }), 'fork')).json(), { status: 'ignored' });
     assert.deepEqual(await (await hook({ ...valid, installation: { id: 999 } }, 'wrong-app')).json(), { status: 'ignored' });
     for (const wrong of [{ number: 999 }, { base: 'wrong-base' }, { head: stageSha }]) {
@@ -895,6 +955,7 @@ test('default and staging issues close only for an authorized, verified merge an
       await engine.tick();
       await engine.tickIssueEffects();
       assert.equal(gh.issues.get(7), true);
+      assert.equal(await engine.nextCleanup(scope.instance), null);
     }
     // Even a correctly signed trigger alone cannot authorize a close.
     const invalids = [{ merged: false }, { base: 'wrong-base' }, { headRepoId: 46 },
@@ -905,6 +966,7 @@ test('default and staging issues close only for an authorized, verified merge an
       await engine.tick();
       await engine.tickIssueEffects();
       assert.equal(gh.issues.get(7), true);
+      assert.equal(await engine.nextCleanup(scope.instance), null);
     }
     gh.pullMap.set(100, exact);
     gh.refs.delete(exact.branch); // Valid merge with GitHub's deleted head branch.
@@ -913,6 +975,7 @@ test('default and staging issues close only for an authorized, verified merge an
     await otherRoute.tick();
     await otherRoute.tickIssueEffects();
     assert.equal(gh.issues.get(7), true);
+    if (base === 'main') gh.issues.set(7, false); // GitHub already auto-closed the linked issue.
     await engine.tick();
     await engine.tickIssueEffects();
     assert.equal(gh.issues.get(7), false);
@@ -923,7 +986,7 @@ test('default and staging issues close only for an authorized, verified merge an
     await engine.tick();
     await engine.tickIssueEffects();
     assert.equal(gh.issues.get(7), true);
-    assert.equal(gh.writes.filter((x) => x === 'close-7').length, 1);
+    assert.equal(gh.writes.filter((x) => x === 'close-7').length, base === 'main' ? 0 : 1);
     assert.deepEqual(gh.projectStatuses.filter(([, , status]) => status === 'done'), [[repo.name, 7, 'done']]);
   });
 });

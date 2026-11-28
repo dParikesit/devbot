@@ -3,15 +3,15 @@ import path from 'node:path';
 import { ServiceHostError } from '@openchamber/sdk';
 import type { GuestSessionEventRequest, ServiceHost } from '@openchamber/sdk';
 import { z } from 'zod';
-import { agentBlockCauses, directory, jobSchema, questionText, reportSchema, sessionId, issueUrl } from '../common.ts';
-import type { BlockReason, Job, Report } from '../common.ts';
+import { agentBlockCauses, cleanupSchema, directory, jobSchema, questionText, reportSchema, sessionId, issueUrl } from '../common.ts';
+import type { BlockReason, Cleanup, Job, Report } from '../common.ts';
 import { digest, revision, sameSelection, workerSnapshot } from '../control.ts';
 import type { WorkerSnapshot } from '../control.ts';
 import { sameScope, scopeOf, scopeSchema } from './config.ts';
 import type { Bootstrap, Scope } from './config.ts';
 import { readPrivate, writePrivate } from './private-files.ts';
 import { WorkError } from './git.ts';
-import type { Work } from './git.ts';
+import type { GitWork, Work } from './git.ts';
 
 export interface Gateway {
   next(): Promise<Job | null>;
@@ -21,6 +21,7 @@ export interface Gateway {
 export class RemoteGateway implements Gateway {
   private snapshot?: WorkerSnapshot;
   private offered?: Job;
+  private cleanup?: Cleanup;
   constructor(private readonly bootstrap: Bootstrap, private readonly bindings: SessionBindings, private readonly fetcher = fetch) {}
   private async request(route: string, body: unknown, revision?: string): Promise<unknown> {
     const res = await this.fetcher(`${this.bootstrap.gateway}/worker/v1/${route}`, {
@@ -55,6 +56,7 @@ export class RemoteGateway implements Gateway {
   async refresh() {
     this.snapshot = undefined;
     this.offered = undefined;
+    this.cleanup = undefined;
     const snapshot = await this.preview();
     if (!sameSelection(this.bootstrap.selection, snapshot)) throw new RuntimeAcceptanceRequired();
     this.snapshot = snapshot;
@@ -62,7 +64,9 @@ export class RemoteGateway implements Gateway {
   }
   async next() {
     if (!this.snapshot) throw new Error('gateway-config-unavailable');
-    const job = z.strictObject({ job: jobSchema.nullable() }).parse(await this.request('next', {}, this.snapshot.revision)).job;
+    const { job, cleanup } = z.strictObject({ job: jobSchema.nullable(), cleanup: cleanupSchema.optional() })
+      .refine((r) => !r.job || !r.cleanup).parse(await this.request('next', { cleanup: 1 }, this.snapshot.revision));
+    this.cleanup = cleanup;
     if (job) {
       if (!this.snapshot.repositories.some((r) => r.name === job.repo && r.route === job.route)) throw new Error('job-route-mismatch');
       for (const [session, worktree] of [[job.session, job.worktree], [job.knownSession, job.knownWorktree]]) {
@@ -72,6 +76,21 @@ export class RemoteGateway implements Gateway {
     }
     this.offered = job ?? undefined;
     return job;
+  }
+  async cleanOffered(work: GitWork, host: Pick<Sessions, 'status'>) {
+    const item = this.cleanup;
+    if (!item || !this.snapshot) return;
+    if (!this.snapshot.repositories.some((r) => r.name === item.repo && r.route === item.route)) throw new Error('cleanup-route-mismatch');
+    let result: 'removed' | 'unowned' | 'retry' = 'unowned';
+    if (this.bindings.matches(item, item.session, item.worktree)) {
+      try {
+        const revision = this.snapshot.revision;
+        result = await work.cleanup(item, async () =>
+          z.strictObject({ current: z.boolean() }).parse(await this.request('report', { kind: 'cleanup-check', id: item.id }, revision)).current
+          && (await host.status(item.session)).status === 'idle');
+      } catch { result = 'retry'; }
+    }
+    await this.request('report', { kind: 'cleanup', id: item.id, result }, this.snapshot.revision);
   }
   async report(value: Report) {
     if (!this.snapshot || this.offered?.id !== value.id) throw new Error('report-route-mismatch');
@@ -91,17 +110,17 @@ const bindingSchema = z.strictObject({ scope: scopeSchema, route: revision, sess
 export class SessionBindings {
   private readonly root: string;
   constructor(dataDir: string, private readonly scope: Scope) { this.root = path.join(dataDir, 'sessions-v1'); }
-  private file(job: Job) {
+  private file(job: Pick<Job, 'repo' | 'issue'>) {
     mkdirSync(this.root, { mode: 0o700, recursive: true });
     if (realpathSync(this.root) !== this.root) throw new Error('unsafe session bindings');
     return path.join(this.root, `${digest([job.repo, job.issue])}.json`);
   }
-  private read(job: Job) {
+  private read(job: Pick<Job, 'repo' | 'issue'>) {
     const saved = readPrivate(this.file(job), 4096);
     return saved === null ? null : bindingSchema.parse(JSON.parse(saved));
   }
   has(job: Job) { return !!this.read(job); }
-  matches(job: Job, session: string, worktree: string) {
+  matches(job: Pick<Job, 'repo' | 'issue' | 'route'>, session: string, worktree: string) {
     const saved = this.read(job);
     return !!saved && sameScope(this.scope, saved.scope) && saved.route === job.route
       && saved.session === session && saved.worktree === worktree;

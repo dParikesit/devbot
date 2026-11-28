@@ -116,6 +116,14 @@ export const jobSchema = z.strictObject({
   && (j.kind !== 'start' || (j.session === null && j.pull === null)));
 export type Job = z.infer<typeof jobSchema>;
 
+export const cleanupSchema = z.strictObject({
+  id: nonce, creator: nonce, route: z.string().regex(/^[0-9a-f]{64}$/), repo: repoName,
+  issue: positiveId, pull: positiveId, head: sha, rootSha: sha, branch: z.string(),
+  session: sessionId, worktree: directory,
+}).refine((c) => c.branch === branchFor(c.issue) && c.head !== c.rootSha);
+export type Cleanup = z.infer<typeof cleanupSchema>;
+export const cleanupReport = z.strictObject({ kind: z.literal('cleanup'), id: nonce, result: z.enum(['removed', 'unowned', 'retry']) });
+
 // One short plain question only; no arbitrary Markdown, URLs, mentions or raw logs.
 export const questionText = z.string().trim().min(8).max(500).refine((s) =>
   s.endsWith('?') && /^[\p{L}\p{M}\p{N} .,?!();'’–-]+$/u.test(s)

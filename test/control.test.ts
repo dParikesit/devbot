@@ -126,7 +126,7 @@ test('TOML rejects weak/duplicate secrets, identity mismatch, unsafe mappings an
 test('v2 migration preserves native status retries and queues only unfinished transitions for Projects', (t) => {
   const database = path.join(temp('v2-status', t), 'gateway.sqlite');
   let store = new Store(database);
-  store.db.exec(`DROP TABLE status_writes;
+  store.db.exec(`DROP TABLE cleanups; DROP TABLE status_writes;
     CREATE TABLE issue_status (task_key TEXT PRIMARY KEY, generation TEXT, status TEXT, due INTEGER, attempts INTEGER, done INTEGER);
     INSERT INTO issue_status VALUES ('a','turn:todo','todo',100,4,0),('b','turn:review','inReview',50,2,1);
     PRAGMA user_version=2;`);
@@ -250,12 +250,12 @@ test('reassignment/removal pauses pinned running and queued intake; restoring ro
   const bindings = new SessionBindings(legacyLan, scope);
   bindings.record({ ...first, route: oldRoute }, 'ses_original', '/lan/original');
   // Recreate the pre-upgrade SQLite shape while keeping its task, inbox, outbox and delivery rows.
-  store.db.exec('DROP TABLE status_writes; DROP TABLE merge_checks; ALTER TABLE outbox DROP COLUMN target; PRAGMA user_version=1');
+  store.db.exec('DROP TABLE cleanups; DROP TABLE status_writes; DROP TABLE merge_checks; ALTER TABLE outbox DROP COLUMN target; PRAGMA user_version=1');
   const history = ['tasks', 'inbox', 'outbox', 'deliveries'].map((table) =>
     store.db.prepare(`SELECT ${table === 'outbox' ? 'id,task_key,content,created,due,attempts,done' : '*'} FROM ${table} ORDER BY rowid`).all());
   store.close();
   store = new Store(database);
-  assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 3);
+  assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 4);
   assert.deepEqual(['tasks', 'inbox', 'outbox', 'deliveries'].map((table) =>
     store.db.prepare(`SELECT ${table === 'outbox' ? 'id,task_key,content,created,due,attempts,done' : '*'} FROM ${table} ORDER BY rowid`).all()), history);
   for (const changedRuntime of [two.replace('agent = "devbot-builder"\n', ''), two.replace('test/model', 'test/replacement')]) {

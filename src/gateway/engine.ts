@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { blockedReasons, boundedText, branchFor, issueUrl, prUrl } from '../common.ts';
-import type { BlockReason, Job, Report } from '../common.ts';
+import type { BlockReason, Cleanup, Job, Report } from '../common.ts';
 import type { GatewayConfig, Repository } from './config.ts';
 import { GitHubError, IssueStatusError, ProjectStatusError } from './github.ts';
 import type { GitHub, Pull } from './github.ts';
@@ -90,8 +90,12 @@ export class Engine {
   private ownedPull(repo: Repository, task: Task, pull: Pull | null): pull is Pull {
     return this.pullBinding(repo, task, pull) && pull.open && !pull.merged;
   }
-  private mergedPull(repo: Repository, task: Task, pull: Pull | null): pull is Pull {
-    return this.pullBinding(repo, task, pull) && !pull.open && pull.merged;
+  private closedPull(repo: Repository, task: Task, pull: Pull | null): pull is Pull {
+    return this.pullBinding(repo, task, pull) && !pull.open;
+  }
+  private recordClosed(task: Task, pull: Pull) {
+    this.store.wantCleanup(task, pull.head, pull.merged, this.now());
+    if (pull.merged) this.store.wantMerge(task, pull.head, this.now(), true);
   }
   private boundHead(task: Task, head: string) {
     return task.head === head || task.publication?.commit === head;
@@ -138,11 +142,14 @@ export class Engine {
   private async planIntake(event: Intake, authorizeNotice: (issue: number) => void): Promise<(() => void) | undefined> {
     const repo = this.repoFor(event);
     if (!repo) return;
-    if (event.kind === 'merge') {
+    if ('head' in event) {
       const task = this.store.byPull(repo.name, event.number);
       if (!task || this.repoFor(task) !== repo || task.job.branch !== event.branch || task.job.base !== event.base
         || !this.boundHead(task, event.head)) return;
-      return () => this.store.wantMerge(task, event.head, this.now());
+      return () => {
+        if (event.kind === 'merge') this.store.wantMerge(task, event.head, this.now());
+        else this.store.wantCleanup(task, event.head, false, this.now());
+      };
     }
     if (repo.actors && !repo.actors.includes(event.actor)) return;
     if (event.kind === 'start') {
@@ -167,7 +174,7 @@ export class Engine {
       const task: Task = {
         key, repo: repo.name, repoId: repo.id, installation: repo.installation, issue: event.number, title: event.title,
         stage: 'queued', job, pull: null, head: null, session: null, worktree: null,
-        turnCount: rootSha ? 1 : 0, created: prior?.created ?? this.now(), updated: this.now(),
+        creator: job.id, turnCount: rootSha ? 1 : 0, created: prior?.created ?? this.now(), updated: this.now(),
       };
       return () => {
         if (!rootSha) {
@@ -203,9 +210,9 @@ export class Engine {
     if (this.store.pending(this.routes) >= 50) throw new QueueFull();
     if (task.pull) {
       const p = await this.gh.pull(repo, task.pull);
-      if (this.mergedPull(repo, task, p) && p.head === task.head) {
+      if (this.closedPull(repo, task, p) && p.head === task.head) {
         return () => {
-          this.store.wantMerge(task, p.head, this.now(), true);
+          this.recordClosed(task, p);
           this.block(task, 'stale-pull');
         };
       }
@@ -238,6 +245,56 @@ export class Engine {
     const offer = this.offer(routes);
     this.offering.set(instance, offer);
     try { return await offer; } finally { this.offering.delete(instance); }
+  }
+
+  async nextCleanup(instance: string): Promise<Cleanup | null> {
+    const routes = this.routesByInstance.get(instance);
+    if (!routes || this.store.first('running', routes)) return null;
+    const item = this.store.cleanup(routes, this.now());
+    if (!item) return null;
+    const task = this.store.get(item.key);
+    const repo = task && this.repoFor(task);
+    if (!task || !repo || repo.instance !== instance || !task.creator || !task.session || !task.worktree
+      || !task.pull || task.head !== item.head) { this.store.cancelCleanup(item.id); return null; }
+    // A lost response/ACK is retryable. Re-read the PR on EVERY offer, including after downtime or a reopen.
+    this.store.deferCleanup(item.id, this.now() + 60_000);
+    if (!await this.confirmCleanup(instance, item.id)) return null;
+    return { id: item.id, creator: task.creator, route: repo.route, repo: repo.name, issue: task.issue, pull: task.pull,
+      head: item.head, rootSha: task.job.rootSha, branch: task.job.branch, worktree: task.worktree, session: task.session };
+  }
+
+  reportCleanup(instance: string, id: string, result: 'removed' | 'unowned' | 'retry'): 'accepted' | 'stale' {
+    const key = this.store.cleanupKey(id);
+    const task = typeof key === 'string' && this.store.get(key);
+    if (!task || this.repoFor(task)?.instance !== instance) return 'stale';
+    if (result === 'retry') this.store.deferCleanup(id, this.now() + 300_000);
+    else this.store.finishCleanup(id);
+    this.note(`LAN cleanup ${task.key}: ${result}`);
+    return 'accepted';
+  }
+
+  async confirmCleanup(instance: string, id: string) {
+    const routes = this.routesByInstance.get(instance);
+    const item = this.store.pendingCleanup(id);
+    const task = item && this.store.get(item.key);
+    const repo = task && this.repoFor(task);
+    if (!routes || !item || !task || repo?.instance !== instance || task.head !== item.head || !task.pull
+      || ['queued', 'running', 'publishing'].includes(task.stage) || this.store.first('running', routes)) return false;
+    const pull = await this.gh.pull(repo, task.pull);
+    if (!pull) return false;
+    // A signed close can precede REST visibility. A real reopen looks identical:
+    // neither authorizes removal, but don't lose the durable close signal.
+    if (this.ownedPull(repo, task, pull) && pull.head === item.head) {
+      this.store.deferCleanup(id, this.now() + 300_000);
+      return false;
+    }
+    if (!this.closedPull(repo, task, pull) || pull.head !== item.head || pull.merged !== item.merged) {
+      this.store.cancelCleanup(id);
+      return false;
+    }
+    const live = this.store.get(task.key);
+    return live?.stage === task.stage && live.job.id === task.job.id && live.head === task.head
+      && !!this.store.pendingCleanup(id) && !this.store.first('running', routes);
   }
 
   private async offer(routes: string): Promise<Job | null> {
@@ -360,15 +417,15 @@ export class Engine {
     const { branch, base, id, pull: existing } = task.job;
     const message = `Devbot issue #${task.issue} (${id})`;
     const awaitingCreate = !existing && p.pullAttemptAt !== undefined && this.now() - p.pullAttemptAt < 20_000;
-    const recoverMerge = async (pull: Pull | null) => {
-      if (!this.mergedPull(repo, task, pull)) return false;
+    const recoverClosed = async (pull: Pull | null) => {
+      if (!this.closedPull(repo, task, pull)) return false;
       if (pull.head === p.commit || (!p.commit && p.writeIntent && pull.head !== p.expected
         && await this.gh.commitMatches(repo, pull.head, p.expected, message, p.changes))) {
         p.commit = pull.head;
-        this.finishPublication(repo, task, pull, true);
+        this.finishPublication(repo, task, pull);
       } else if (pull.head === task.head) {
         this.store.atomic(() => {
-          this.store.wantMerge(task, pull.head, this.now(), true);
+          this.recordClosed(task, pull);
           this.block(task, 'stale-pull');
         });
       } else throw new StalePull();
@@ -377,17 +434,17 @@ export class Engine {
     const findPull = (candidates: Pull[]) => {
       const candidate = candidates[0];
       if (candidates.length !== 1 || !p.pullIntent || !this.pullBinding(repo, task, candidate)
-        || (!candidate.open && !candidate.merged) || candidate.head !== p.commit) throw new StalePull();
+        || candidate.head !== p.commit) throw new StalePull();
       task.pull = candidate.number;
       this.save(task);
     };
-    // Recover a successful create whose response was lost, even if a reviewer merged immediately and GitHub deleted its branch.
+    // Recover a successful create whose response was lost, even after an immediate close and branch deletion.
     if (!task.pull && p.pullIntent && p.commit) {
       const candidates = await this.gh.pulls(repo, branch);
       if (candidates.length) findPull(candidates);
     }
     const prior = task.pull ? await this.gh.pull(repo, task.pull) : null;
-    if (await recoverMerge(prior)) return;
+    if (await recoverClosed(prior)) return;
     if (task.pull && !prior && awaitingCreate) throw new Error('awaiting-pull-visibility');
     if (!await this.gh.ref(repo, base)) throw new MissingBase();
     let head = await this.gh.ref(repo, branch);
@@ -442,7 +499,7 @@ export class Engine {
       findPull(candidates);
     }
     const confirmed = await this.gh.pull(repo, task.pull!);
-    if (await recoverMerge(confirmed)) return;
+    if (await recoverClosed(confirmed)) return;
     if (!confirmed && !existing && !p.linked && p.pullAttemptAt !== undefined
       && this.now() - p.pullAttemptAt < 20_000) throw new Error('awaiting-pull-visibility');
     if (!this.ownedPull(repo, task, confirmed)) throw new StalePull();
@@ -450,10 +507,10 @@ export class Engine {
       if (existing && confirmed.head === p.expected) throw new Error('pull-head-not-yet-visible');
       throw new StalePull();
     }
-    this.finishPublication(repo, task, confirmed, false);
+    this.finishPublication(repo, task, confirmed);
   }
 
-  private finishPublication(repo: Repository, task: Task, pull: Pull, merged: boolean) {
+  private finishPublication(repo: Repository, task: Task, pull: Pull) {
     const p = task.publication!;
     this.store.atomic(() => {
       task.head = pull.head;
@@ -462,8 +519,11 @@ export class Engine {
       this.save(task);
       if (!p.linked) this.store.notify(task, `${task.job.id}:published`,
         `${task.job.pull ? 'Devbot updated the existing pull request' : 'Devbot opened a pull request'}: ${prUrl(repo.name, pull.number)}`, p.created);
-      if (merged) this.store.wantMerge(task, pull.head, this.now(), true);
-      else this.store.wantStatus(task, 'inReview', this.now());
+      if (!pull.open) this.recordClosed(task, pull);
+      else {
+        this.store.wantDevelopmentLink(task, pull.head, this.now());
+        this.store.wantStatus(task, 'inReview', this.now());
+      }
     });
   }
 
@@ -476,10 +536,11 @@ export class Engine {
       if (merge) await this.tickMerge(merge);
       else await this.tickStatus('issue');
       await this.tickStatus('project');
+      await this.tickStatus('development');
     } finally { this.updatingIssue = false; }
   }
 
-  private async tickStatus(target: 'issue' | 'project') {
+  private async tickStatus(target: 'issue' | 'project' | 'development') {
     const item = this.store.statusWrite(target, this.now(), this.routes);
     if (!item) return;
     const task = this.store.get(item.key);
@@ -490,7 +551,8 @@ export class Engine {
       // One lane serializes mutations. The adapter checks current again just before sending a mutation.
       const result = item.target === 'issue'
         ? await this.gh.setIssueStatus(repo, task.issue, item.status, current)
-        : await this.gh.setProjectStatus(repo, task.issue, item.status, current);
+        : item.target === 'project' ? await this.gh.setProjectStatus(repo, task.issue, item.status, current)
+        : await this.linkPublishedPull(repo, task, item.generation, current);
       if (current() && result !== 'superseded') {
         if (result === 'preview-unavailable') this.note(`issue status ${task.key}: preview unavailable (not applied)`);
         this.store.settleStatus(item, item.attempts, this.now(), true);
@@ -504,9 +566,19 @@ export class Engine {
           this.store.settleStatus(item, attempts, this.now() + Math.max(retryDelay(attempts), apiDelay(error)), exhausted);
           if (exhausted && target === 'issue') this.post(task, 'status-update-failed',
             `Devbot could not update GitHub Issue Status. This does not stop publication. ${retryExplanation(error)}`);
+          if (exhausted && target === 'development') this.store.notify(task, `development:${task.key}:${item.generation}`,
+            `Devbot could not confirm the Development link to PR #${task.pull}. Check the Development sidebar and link it manually if missing. ${retryExplanation(error)}`, this.now());
         });
       }
     }
+  }
+
+  private async linkPublishedPull(repo: Repository, task: Task, head: string, current: () => boolean) {
+    if (!task.pull || head !== task.head) throw new StalePull();
+    const pull = await this.gh.pull(repo, task.pull);
+    if (!this.pullBinding(repo, task, pull) || pull.head !== head) throw new StalePull();
+    if (!pull.open || pull.merged || !current()) return;
+    await this.gh.ensureDevelopmentLink(repo, task.issue, pull, current);
   }
 
   private async tickMerge(item: NonNullable<ReturnType<Store['mergeCheck']>>) {
@@ -528,10 +600,11 @@ export class Engine {
         }
         return;
       }
-      if (!this.mergedPull(repo, task, pull)) throw new Error('merge-not-visible');
+      if (pull.open || !pull.merged) throw new Error('merge-not-visible');
       const live = this.store.get(task.key);
       if (!live || live.pull !== task.pull || this.repoFor(live) !== repo || !this.boundHead(live, pull.head)
         || !this.store.verifyMerge(item)) return;
+      this.store.wantCleanup(live, pull.head, true, this.now());
       const issue = await this.gh.issue(repo, live.issue);
       if (!issue) throw new Error('issue-unavailable');
       if (issue.open) await this.gh.closeIssue(repo, live.issue);

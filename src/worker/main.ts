@@ -127,8 +127,10 @@ async function loop() {
       status = 'route-paused'; notice(routeProblem); return;
     }
     const repositories = Object.fromEntries(snapshot.repositories.map((r) => [r.name, r]));
-    runner = new Runner(journal, gateway, host.sessions, new GitWork(repositories, dataDir), snapshot);
+    const work = new GitWork(repositories, dataDir);
+    runner = new Runner(journal, gateway, host.sessions, work, snapshot);
     await runner.tick();
+    if (!journal.read()) await gateway.cleanOffered(work, host.sessions);
     failures = 0;
     status = 'connected';
     notice(null);

@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
 import type { BlockReason, Change, Job } from '../common.ts';
 import type { IssueStatus, ProjectStatus } from './github.ts';
 import type { Intake } from './webhook.ts';
@@ -11,13 +12,13 @@ export type Task = {
   key: string; repo: string; repoId: number; installation: number; issue: number; title: string;
   stage: 'queued' | 'running' | 'question' | 'blocked' | 'publishing' | 'published';
   job: Job; reason?: BlockReason; pull: number | null; head: string | null; session: string | null; worktree: string | null;
-  turnCount: number; created: number; updated: number; dispatchRecorded?: true; publication?: Publication;
+  turnCount: number; created: number; updated: number; creator?: string; dispatchRecorded?: true; publication?: Publication;
 };
 type NoticeTarget = { repo: string; repoId: number; installation: number; issue: number; route: string };
 export type Outbox = { id: string; key: string; target?: NoticeTarget; content: string; created: number; attempts: number };
-type StatusTarget = 'issue' | 'project';
+type StatusTarget = 'issue' | 'project' | 'development';
 type StatusWrite = { key: string; generation: string; attempts: number } & (
-  { target: 'issue'; status: IssueStatus } | { target: 'project'; status: ProjectStatus }
+  { target: 'issue'; status: IssueStatus } | { target: 'project'; status: ProjectStatus } | { target: 'development'; status: 'inReview' }
 );
 type MergeCheck = { key: string; head: string; attempts: number; verified: boolean };
 export class StoreVersionError extends Error {}
@@ -42,12 +43,17 @@ export class Store {
     try {
       this.atomic(() => {
         const version = this.db.prepare('PRAGMA user_version').get()?.user_version;
-        if (version === 3) return;
-        if (version !== 2 && version !== 1 && (version !== 0 || this.db.prepare('SELECT 1 FROM tasks LIMIT 1').get()
+        if (version === 4) return;
+        if (version !== 3 && version !== 2 && version !== 1 && (version !== 0 || this.db.prepare('SELECT 1 FROM tasks LIMIT 1').get()
           || this.db.prepare('SELECT 1 FROM inbox WHERE done=0 LIMIT 1').get()
           || this.db.prepare('SELECT 1 FROM outbox WHERE done=0 LIMIT 1').get())) {
           throw new StoreVersionError('gateway database version has unowned or unsupported state');
         }
+        this.db.exec(`CREATE TABLE cleanups (id TEXT PRIMARY KEY, task_key TEXT NOT NULL, head TEXT NOT NULL,
+          merged INTEGER NOT NULL, due INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0, UNIQUE(task_key,head));
+          CREATE INDEX cleanups_due ON cleanups(done,due);
+          PRAGMA user_version = 4`);
+        if (version === 3) return;
         if (version !== 2) this.db.exec(`
           ALTER TABLE outbox ADD COLUMN target TEXT;
           CREATE TABLE merge_checks (task_key TEXT PRIMARY KEY, head TEXT NOT NULL, due INTEGER NOT NULL,
@@ -66,7 +72,6 @@ export class Store {
             SELECT task_key,'project',generation,status,due FROM issue_status WHERE done=0;
           DROP TABLE issue_status;
         `);
-        this.db.exec('PRAGMA user_version = 3');
       });
     } catch (error) {
       this.db.close();
@@ -161,6 +166,10 @@ export class Store {
   wantStatus(task: Task, status: IssueStatus, now: number) {
     for (const target of ['issue', 'project'] as const) this.queueStatus(task.key, target, `${task.job.id}:${status}`, status, now);
   }
+  wantDevelopmentLink(task: Task, head: string, now: number) {
+    // A verified publication gets its own retry budget, independent of the two status writes.
+    this.queueStatus(task.key, 'development', head, 'inReview', now);
+  }
   private queueStatus(key: string, target: StatusTarget, generation: string, status: ProjectStatus, now: number) {
     this.db.prepare(`INSERT INTO status_writes(task_key,target,generation,status,due) VALUES (?,?,?,?,?)
       ON CONFLICT(task_key,target) DO UPDATE SET generation=excluded.generation,
@@ -174,7 +183,8 @@ export class Store {
       AND (s.status='done' OR NOT EXISTS (SELECT 1 FROM merge_checks m WHERE m.task_key=s.task_key))
       ORDER BY s.due,s.rowid LIMIT 1`).get(target, now, routes);
     return r && { key: String(r.task_key), generation: String(r.generation),
-      attempts: Number(r.attempts), ...(target === 'issue' ? { target, status: r.status as IssueStatus } : { target, status: r.status as ProjectStatus }) };
+      attempts: Number(r.attempts), ...(target === 'development' ? { target, status: 'inReview' }
+        : target === 'issue' ? { target, status: r.status as IssueStatus } : { target, status: r.status as ProjectStatus }) };
   }
   currentStatus(item: StatusWrite): boolean {
     return !!this.db.prepare(`SELECT 1 FROM status_writes s WHERE task_key=? AND target=? AND generation=? AND done=0
@@ -218,4 +228,32 @@ export class Store {
       this.queueStatus(item.key, 'project', `merge:${item.head}`, 'done', now);
     });
   }
+
+  wantCleanup(task: Task, head: string, merged: boolean, now: number) {
+    if (task.creator && task.pull && task.worktree && task.session) {
+      this.db.prepare(`INSERT INTO cleanups(id,task_key,head,merged,due) VALUES (?,?,?,?,?)
+        ON CONFLICT(task_key,head) DO UPDATE SET id=excluded.id,merged=1,due=excluded.due
+        WHERE cleanups.done=0 AND cleanups.merged=0 AND excluded.merged=1`)
+        .run(randomUUID(), task.key, head, Number(merged), now);
+    }
+  }
+  cleanup(routes: string, now: number) {
+    const r = this.db.prepare(`SELECT c.* FROM cleanups c JOIN tasks t ON t.key=c.task_key
+      WHERE c.done=0 AND c.due<=? AND t.stage NOT IN ('queued','running','publishing')
+      AND json_extract(t.data,'$.job.route') IN (SELECT value FROM json_each(?))
+      ORDER BY c.due,c.rowid LIMIT 1`).get(now, routes);
+    return r && { id: String(r.id), key: String(r.task_key), head: String(r.head), merged: r.merged === 1 };
+  }
+  deferCleanup(id: string, due: number) {
+    this.db.prepare('UPDATE cleanups SET due=? WHERE id=? AND done=0').run(due, id);
+  }
+  cancelCleanup(id: string) { this.db.prepare('DELETE FROM cleanups WHERE id=? AND done=0').run(id); }
+  cleanupKey(id: string) {
+    return this.db.prepare('SELECT task_key FROM cleanups WHERE id=?').get(id)?.task_key;
+  }
+  pendingCleanup(id: string) {
+    const r = this.db.prepare('SELECT task_key,head,merged FROM cleanups WHERE id=? AND done=0').get(id);
+    return r && { key: String(r.task_key), head: String(r.head), merged: r.merged === 1 };
+  }
+  finishCleanup(id: string) { this.db.prepare('UPDATE cleanups SET done=1 WHERE id=?').run(id); }
 }
