@@ -3,7 +3,7 @@ import path from 'node:path';
 import { ServiceHostError } from '@openchamber/sdk';
 import type { GuestSessionEventRequest, ServiceHost } from '@openchamber/sdk';
 import { z } from 'zod';
-import { agentBlockCauses, cleanupSchema, directory, jobSchema, questionText, reportSchema, sessionId, issueUrl } from '../common.ts';
+import { agentBlockCauses, cleanupProtocol, cleanupSchema, directory, jobSchema, questionText, reportSchema, sessionId, issueUrl } from '../common.ts';
 import type { BlockReason, Cleanup, CleanupResult, Job, Report } from '../common.ts';
 import { digest, revision, sameSelection, workerSnapshot } from '../control.ts';
 import type { WorkerSnapshot } from '../control.ts';
@@ -69,7 +69,7 @@ export class RemoteGateway implements Gateway {
   async next(includeCleanup = false) {
     if (!this.snapshot) throw new Error('gateway-config-unavailable');
     const { job, cleanup } = z.strictObject({ job: jobSchema.nullable(), cleanup: cleanupSchema.nullish() })
-      .parse(await this.request('next', { cleanup: includeCleanup }, this.snapshot.revision));
+      .parse(await this.request('next', includeCleanup ? { cleanup: cleanupProtocol } : {}, this.snapshot.revision));
     this.cleanup = undefined;
     if (cleanup) {
       if (!includeCleanup || job || !this.snapshot.repositories.some((r) => r.name === cleanup.repo && r.route === cleanup.route)) {
@@ -98,11 +98,11 @@ export class RemoteGateway implements Gateway {
     if (!this.snapshot || this.cleanup !== job) throw new Error('cleanup-route-mismatch');
     if (!this.bindings.matches(job, job.session, job.worktree)) return false;
     return z.strictObject({ status: z.enum(['accepted', 'stale']) })
-      .parse(await this.request('report', { id: job.id, kind: 'cleanup-claim', tree: job.tree }, this.snapshot.revision)).status === 'accepted';
+      .parse(await this.request('report', { id: job.id, kind: 'cleanup-claim', protocol: cleanupProtocol, tree: job.tree }, this.snapshot.revision)).status === 'accepted';
   }
   async reportCleanup(job: Cleanup, result: CleanupResult) {
     if (!this.snapshot || this.cleanup !== job) throw new Error('cleanup-route-mismatch');
-    await this.request('report', { id: job.id, kind: 'cleanup-result', result }, this.snapshot.revision);
+    await this.request('report', { id: job.id, kind: 'cleanup-result', protocol: cleanupProtocol, result }, this.snapshot.revision);
   }
   ownsCleanup(job: Cleanup) {
     try { return this.bindings.matches(job, job.session, job.worktree); }

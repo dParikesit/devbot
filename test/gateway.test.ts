@@ -1038,7 +1038,7 @@ test('rapid merge during ambiguous creation is reconciled, and transient closure
   const cleanup = await engine.nextCleanup(scope.instance);
   assert.equal(cleanup?.head, gh.pullMap.get(100)?.head, 'failed issue closure does not hold local cleanup');
   assert.equal(await engine.claimCleanup(scope.instance, cleanup!.id, cleanup!.tree), 'accepted');
-  assert.equal(engine.reportCleanup(scope.instance, cleanup!.id, 'removed'), 'accepted');
+  assert.equal(engine.reportCleanup(scope.instance, cleanup!.id, 'local-archived'), 'accepted');
   store.close();
   store = new Store(database);
   engine = make();
@@ -1078,7 +1078,7 @@ test('a rapid unmerged close after an ambiguous PR create persists worker cleanu
   assert.equal(offer.head, pull.head);
   assert.equal(await engine.nextCleanup('other-instance'), null);
   assert.equal(await engine.claimCleanup('other-instance', offer.id, offer.tree), 'stale');
-  assert.equal(engine.reportCleanup(scope.instance, offer.id, 'removed'), 'stale', 'a completion must follow authorization');
+  assert.equal(engine.reportCleanup(scope.instance, offer.id, 'local-archived'), 'stale', 'a completion must follow authorization');
   assert.equal(engine.reportCleanup(scope.instance, offer.id, 'session-busy'), 'accepted');
   assert.equal(await engine.nextCleanup(scope.instance), null);
   time.progress();
@@ -1106,8 +1106,9 @@ test('a rapid unmerged close after an ambiguous PR create persists worker cleanu
   assert.equal(await engine.claimCleanup(scope.instance, offer.id, offer.tree), 'stale');
   gh.pullMap.set(pull.number, pull);
   assert.equal(await engine.claimCleanup(scope.instance, offer.id, offer.tree), 'accepted');
-  assert.equal(engine.reportCleanup(scope.instance, offer.id, 'removed'), 'accepted');
-  assert.equal(engine.reportCleanup(scope.instance, offer.id, 'removed'), 'stale');
+  assert.equal(engine.reportCleanup(scope.instance, offer.id, 'local-archived'), 'accepted');
+  assert.equal(engine.reportCleanup(scope.instance, offer.id, 'local-removal-rolled-back'), 'stale');
+  assert.equal(engine.reportCleanup(scope.instance, offer.id, 'local-archived'), 'stale');
   intake(engine, 'pull_request', mergedHook(pull), 'close-replay');
   await engine.tick();
   assert.equal(await engine.nextCleanup(scope.instance), null);

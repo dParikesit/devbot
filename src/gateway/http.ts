@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { MAX_REPORT, MAX_WEBHOOK, HttpError, body, cleanupReportSchema, json, parseJson, reportSchema, sameSecret } from '../common.ts';
+import { MAX_REPORT, MAX_WEBHOOK, HttpError, body, cleanupProtocol, cleanupReportSchema, json, parseJson, reportSchema, sameSecret } from '../common.ts';
 import type { Engine } from './engine.ts';
 import { takeEvent, verifyWebhook } from './webhook.ts';
 
@@ -37,7 +37,7 @@ export function gatewayServer(engine: Engine, webhookSecret: string) {
         if (req.headers['x-devbot-config'] !== identity.snapshot.revision) throw new HttpError(409, 'stale-config');
         if (path === '/worker/v1/next') {
           const raw = await body(req, 1024);
-          const wantsCleanup = !!raw.length && (parseJson(raw) as { cleanup?: unknown } | null)?.cleanup === true;
+          const wantsCleanup = !!raw.length && (parseJson(raw) as { cleanup?: unknown } | null)?.cleanup === cleanupProtocol;
           const job = await engine.next(identity.snapshot.instance);
           return json(res, 200, { job, ...(!job && wantsCleanup ? { cleanup: await engine.nextCleanup(identity.snapshot.instance) } : {}) });
         }

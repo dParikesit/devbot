@@ -121,12 +121,14 @@ export const cleanupSchema = z.strictObject({
   rootSha: sha, head: sha, tree: sha, session: sessionId, worktree: directory,
 });
 export type Cleanup = z.infer<typeof cleanupSchema>;
-export const cleanupResultSchema = z.enum(['removed', 'local-binding-unavailable', 'session-busy',
-  'session-unavailable', 'local-snapshot-unverified', 'local-removal-incomplete', 'local-removal-rolled-back']);
+export const cleanupProtocol = 4;
+export const cleanupResultSchema = z.enum(['local-archived', 'local-binding-unavailable', 'session-busy',
+  'session-unavailable', 'local-provenance-unavailable', 'local-snapshot-unverified',
+  'local-removal-incomplete', 'local-removal-rolled-back']);
 export type CleanupResult = z.infer<typeof cleanupResultSchema>;
 export const cleanupReportSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('cleanup-claim'), id: nonce, tree: sha }),
-  z.strictObject({ kind: z.literal('cleanup-result'), id: nonce, result: cleanupResultSchema }),
+  z.strictObject({ kind: z.literal('cleanup-claim'), protocol: z.literal(cleanupProtocol), id: nonce, tree: sha }),
+  z.strictObject({ kind: z.literal('cleanup-result'), protocol: z.literal(cleanupProtocol), id: nonce, result: cleanupResultSchema }),
 ]);
 
 // One short plain question only; no arbitrary Markdown, URLs, mentions or raw logs.

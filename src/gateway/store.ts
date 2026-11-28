@@ -269,6 +269,10 @@ export class Store {
   claimCleanup(id: string) {
     return this.db.prepare('UPDATE cleanup_intents SET claimed=1 WHERE id=? AND done=0').run(id).changes === 1;
   }
+  releaseCleanup(id: string, due: number) {
+    this.db.prepare(`UPDATE cleanup_intents SET id=?,claimed=0,done=0,due=?,result='local-removal-rolled-back'
+      WHERE id=?`).run(randomUUID(), due, id);
+  }
   settleCleanup(id: string, result: string, due: number, done: boolean) {
     this.db.prepare('UPDATE cleanup_intents SET result=?,due=?,done=? WHERE id=? AND done=0')
       .run(result, due, Number(done), id);

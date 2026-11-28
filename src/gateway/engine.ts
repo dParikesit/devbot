@@ -617,7 +617,9 @@ export class Engine {
   }
   private cleanupDeferred(item: CleanupIntent, reason: string, done = false) {
     this.store.settleCleanup(item.id, reason, this.now() + 60_000, done);
-    if (item.result !== reason) this.note(`local cleanup ${item.key} PR #${item.pull}: ${reason}${done ? ' (stopped)' : ' (will retry)'}`);
+    if (item.result !== reason) {
+      this.note(`local cleanup ${item.key} PR #${item.pull} (${item.id}): ${reason}${done ? ' (stopped)' : ' (will retry)'}`);
+    }
   }
   async nextCleanup(instance: string): Promise<Cleanup | null> {
     const routes = this.routesByInstance.get(instance);
@@ -660,7 +662,7 @@ export class Engine {
           return 'stale';
         }
         if (!this.pullBinding(repo, task, pull) || pull.head !== item.head) {
-          this.cleanupDeferred(latest, 'closed PR does not match the saved publication', true);
+          this.cleanupDeferred(latest, 'closed PR does not match the saved publication', !latest.claimed);
           return 'stale';
         }
         if (pull.merged) this.store.wantMerge(live.task, pull.head, this.now(), true);
@@ -675,10 +677,19 @@ export class Engine {
     return this.store.atomic(() => {
       const item = this.store.cleanup(id);
       const target = item && this.cleanupTarget(item, instance);
-      if (!item || !target || item.done || (result === 'removed' && !item.claimed)) return 'stale';
-      if (result === 'removed') this.store.settleCleanup(id, result, this.now(), true);
-      else {
-        const terminal = result === 'local-binding-unavailable' || result === 'local-snapshot-unverified';
+      if (!item || !target) return 'stale';
+      if (result === 'local-removal-rolled-back' && !item.done) {
+        // A durable local rollback may follow a failed reauthorization. Invalidate
+        // the old offer so a delayed rollback report cannot release a later claim.
+        this.store.releaseCleanup(id, this.now() + 60_000);
+        this.note(`local cleanup ${item.key} PR #${item.pull}: original worktree restored; revision fence released`);
+      } else if (item.done || (result === 'local-archived' && !item.claimed)) return 'stale';
+      else if (result === 'local-archived') {
+        this.store.settleCleanup(id, result, this.now(), true);
+        this.note(`local cleanup ${item.key} PR #${item.pull} (${id}): local-archived (branch retired; recovery archive retained)`);
+      } else {
+        const terminal = result === 'local-binding-unavailable' || result === 'local-provenance-unavailable'
+          || result === 'local-snapshot-unverified';
         this.cleanupDeferred(item, result, terminal);
         if (terminal) this.store.notify(target.task, `cleanup:${id}`,
           'Devbot stopped local cleanup because the worktree or branch could not be verified as the published snapshot. Inspect the LAN checkout and gateway logs.', this.now());
