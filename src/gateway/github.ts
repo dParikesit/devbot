@@ -14,6 +14,7 @@ export interface GitHub {
   issue(repo: Repository, issue: number): Promise<{ open: boolean; labels: string[] } | null>;
   defaultBranch(repo: Repository): Promise<string>;
   ref(repo: Repository, branch: string): Promise<string | null>;
+  isAncestor(repo: Repository, base: string, tip: string): Promise<boolean>;
   createRef(repo: Repository, branch: string, base: string): Promise<void>;
   createCommit(repo: Repository, branch: string, expected: string, message: string, changes: Change[]): Promise<void>;
   commitMatches(repo: Repository, commit: string, expected: string, message: string, changes: Change[]): Promise<boolean>;
@@ -139,6 +140,15 @@ export class GitHubApp implements GitHub {
     if (!result) return null;
     if (result.ref !== `refs/heads/${branch}` || result.object.type !== 'commit') throw new GitHubError(409);
     return sha.parse(result.object.sha);
+  }
+
+  async isAncestor(repo: Repository, base: string, tip: string): Promise<boolean> {
+    const from = sha.parse(base), to = sha.parse(tip);
+    if (from === to) return true;
+    const comparison = await this.repo<{
+      status: string; base_commit?: { sha: string }; merge_base_commit?: { sha: string };
+    } | null>(repo, `/compare/${from}...${to}?per_page=1`, 'GET', undefined, true);
+    return comparison?.status === 'ahead' && comparison.base_commit?.sha === from && comparison.merge_base_commit?.sha === from;
   }
 
   async createRef(repo: Repository, branch: string, base: string): Promise<void> {

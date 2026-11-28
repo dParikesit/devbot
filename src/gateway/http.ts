@@ -37,7 +37,7 @@ export function gatewayServer(engine: Engine, webhookSecret: string) {
         if (req.headers['x-devbot-config'] !== identity.snapshot.revision) throw new HttpError(409, 'stale-config');
         if (path === '/worker/v1/next') {
           await body(req, 1024);
-          return json(res, 200, { job: engine.next(identity.snapshot.instance) });
+          return json(res, 200, { job: await engine.next(identity.snapshot.instance) });
         }
         const report = reportSchema.safeParse(parseJson(await body(req, MAX_REPORT)));
         if (!report.success) throw new HttpError(400, 'invalid-report');

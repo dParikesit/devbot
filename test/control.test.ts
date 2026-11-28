@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import type { Job, Report } from '../src/common.ts';
+import { digest, selectionOf } from '../src/control.ts';
 import { parseGatewayToml } from '../src/gateway/config.ts';
 import { Engine } from '../src/gateway/engine.ts';
 import { gatewayServer } from '../src/gateway/http.ts';
@@ -48,12 +49,36 @@ test('TOML loads inline and file token, case-insensitive names, literal dotted r
   const runtime = parsed.instances.get('second')!.snapshot;
   assert.equal(runtime.pollSeconds, 3);
   assert.equal(runtime.turnMinutes, 45);
-  assert.equal(runtime.agent, 'devbot-builder');
+  assert.equal(runtime.agent, undefined);
   assert.equal(runtime.repositories[0].local, '/lan/SecretMoon');
   assert.equal(runtime.repositories[0].worktreeRoot, 'default');
   assert.equal(runtime.repositories[0].validator, 'node');
   const sample = readFileSync('deploy/gateway.example.toml', 'utf8').replace('REPLACE_WITH_A_GENERATED_32_BYTE_BASE64URL_TOKEN', workerSecret);
   assert.equal(parseGatewayToml(sample).repositories[0].name, 'dparikesit/devbot');
+  const installed = parsed.instances.get('openchamber')!.snapshot;
+  assert.deepEqual(selectionOf(installed), { model: 'test/model', agent: 'devbot-builder' });
+  // Byte-for-byte compatibility for an explicit devbot-builder installation.
+  const mapping = { local: '/lan/rocket', worktreeRoot: 'default', sshIdentity: 'none', validator: 'node' };
+  assert.equal(installed.repositories[0].route,
+    digest([1, 42, 'my-devbot[bot]', 'orion/rocket', 45, 123, 'openchamber', mapping, 'test/model', 'devbot-builder', 45]));
+  assert.equal(installed.revision, digest({
+    version: 1, instance: 'openchamber', revision: '', model: 'test/model', agent: 'devbot-builder',
+    pollSeconds: 5, turnMinutes: 45, repositories: [{ ...mapping, name: 'orion/rocket', route: installed.repositories[0].route }],
+  }));
+});
+
+test('runtime changes are deliberate; an omitted agent, another agent or another model changes the pinned route', () => {
+  const snapshot = (toml: string) => parseGatewayToml(toml).instances.get('openchamber')!.snapshot;
+  const defaultAgent = snapshot(configToml.replace('agent = "devbot-builder"\n', ''));
+  const primary = snapshot(configToml.replace('devbot-builder', 'Existing.build_2'));
+  const model = snapshot(configToml.replace('test/model', 'other-provider/vendor/model:1@date'));
+  assert.equal(Object.hasOwn(defaultAgent, 'agent'), false);
+  assert.equal(primary.agent, 'Existing.build_2');
+  assert.equal(model.model, 'other-provider/vendor/model:1@date');
+  for (const changed of [defaultAgent, primary, model]) {
+    assert.notEqual(changed.revision, revisionFor('openchamber'));
+    assert.notEqual(changed.repositories[0].route, repo.route);
+  }
 });
 
 test('TOML rejects weak/duplicate secrets, identity mismatch, unsafe mappings and malformed TOML without echoing input', () => {
@@ -71,7 +96,11 @@ test('TOML rejects weak/duplicate secrets, identity mismatch, unsafe mappings an
     `${configToml}\nworktreeRoot = "/tmp/elsewhere"`,
     `${configToml}\nsshIdentity = "/home/operator/.ssh/id_rsa"`,
     `${configToml}\nvalidator = ["/bin/sh", "-c", "some command"]`,
-    configToml.replace('model = "test/model"', 'model = "test/model"\nagent = "build"'),
+    ...['/bin/sh', 'build --allow', '../build', 'x;echo', '', 'a'.repeat(129)].map((agent) =>
+      configToml.replace('devbot-builder', agent)),
+    ...['', 'openchamber/auto', 'missing-provider', 'provider//model', 'provider/a/../b', 'provider/name#variant'].map((model) =>
+      configToml.replace('test/model', model)),
+    configToml.replace('model = "test/model"\n', ''),
     configToml.replace('model = "test/model"', 'model = "test/model"\nturnMinutes = 999'),
     configToml.replace('model = "test/model"', 'model = "test/model"\npermissions = ["allow"]'),
     two.replace('id = 46', 'id = 45'),
@@ -186,35 +215,42 @@ test('reassignment/removal pauses pinned running and queued intake; restoring ro
   let engine = new Engine(store, both, gh);
   take(engine, 7);
   await engine.tick();
-  const first = engine.next('openchamber')!;
+  const first = (await engine.next('openchamber'))!;
   assert.equal(engine.report('openchamber', { id: first.id, kind: 'dispatch' }), 'accepted');
   assert.equal(engine.report('openchamber', { id: first.id, kind: 'bound', session: 'ses_original', worktree: '/lan/original' }), 'accepted');
   take(engine, 8);
   store.close();
   store = new Store(database);
+  for (const changedRuntime of [two.replace('agent = "devbot-builder"\n', ''), two.replace('test/model', 'test/replacement')]) {
+    const changed = new Engine(store, parseGatewayToml(changedRuntime, () => secondToken), gh);
+    assert.equal(changed.paused(), true);
+    assert.equal(await changed.next('openchamber'), null);
+    assert.equal(changed.report('openchamber', { id: first.id, kind: 'ready', expected: first.expected, changes: initialChanges }), 'stale');
+    assert.equal(store.get('orion/rocket:7')?.session, 'ses_original');
+  }
   const changed = parseGatewayToml(two.replace('instance = "openchamber"', 'instance = "second"'), () => secondToken);
   engine = new Engine(store, changed, gh);
   assert.equal(engine.paused(), true);
   for (const instance of ['openchamber', 'second']) {
-    assert.equal(engine.next(instance), null);
+    assert.equal(await engine.next(instance), null);
     assert.equal(engine.report(instance, { id: first.id, kind: 'ready', expected: first.expected, changes: initialChanges }), 'stale');
   }
   take(engine, 7, 0, undefined, 'd-relabeled-while-reassigned');
   await engine.tick();
   assert.equal(store.get('orion/rocket:8'), undefined);
   assert.equal(store.get('orion/rocket:7')?.session, 'ses_original');
-  assert.equal(engine.next('second'), null);
+  assert.equal(await engine.next('second'), null);
   const removed = parseGatewayToml(two.replace(/\[repo.Orion.Rocket\][\s\S]*?(?=\[instances.second\])/, ''), () => secondToken);
   assert.equal(new Engine(store, removed, gh).paused(), true);
   const restored = parseGatewayToml(two.replace('id = 45', 'baseBranch = "staging"\nid = 45'), () => secondToken);
   engine = new Engine(store, restored, gh);
   assert.equal(engine.paused(), false);
-  assert.equal(engine.next('openchamber')?.knownSession, 'ses_original');
+  assert.equal((await engine.next('openchamber'))?.knownSession, 'ses_original');
   assert.equal(engine.report('openchamber', { id: first.id, kind: 'question', question: 'Which material should the cabin use?' }), 'accepted');
   take(engine, 7, 0, `@my-devbot answer ${first.id} Use pine.`, 'd-answer');
   await engine.tick(); // old, correctly pinned issue 8 is processed first
   await engine.tick();
-  const answer = engine.next('openchamber')!;
+  const answer = (await engine.next('openchamber'))!;
   assert.equal(answer.kind, 'answer');
   assert.equal(answer.session, 'ses_original');
   assert.equal(answer.base, 'main');
@@ -225,8 +261,8 @@ test('a removed runtime route cannot publish its pending result or block another
   const store = new Store(':memory:');
   t.after(() => store.close());
   const gh = new FakeGitHub();
-  const ready = (engine: Engine, instance: string) => {
-    const job = engine.next(instance)!;
+  const ready = async (engine: Engine, instance: string) => {
+    const job = (await engine.next(instance))!;
     assert.equal(engine.report(instance, { id: job.id, kind: 'dispatch' }), 'accepted');
     assert.equal(engine.report(instance, { id: job.id, kind: 'bound', session: `ses_${instance}`, worktree: `/lan/${instance}` }), 'accepted');
     assert.equal(engine.report(instance, { id: job.id, kind: 'ready', expected: job.expected, changes: initialChanges }), 'accepted');
@@ -234,7 +270,7 @@ test('a removed runtime route cannot publish its pending result or block another
   const engine = new Engine(store, both, gh);
   take(engine, 7);
   await engine.tick();
-  ready(engine, 'openchamber');
+  await ready(engine, 'openchamber');
   const changed = parseGatewayToml(two.replace('/lan/rocket', '/lan/new-rocket'), () => secondToken);
   const during = new Engine(store, changed, gh);
   await during.tick();
@@ -242,7 +278,7 @@ test('a removed runtime route cannot publish its pending result or block another
   assert.ok(!gh.writes.includes('commit'));
   take(during, 8, 1);
   await during.tick();
-  ready(during, 'second');
+  await ready(during, 'second');
   await during.tick();
   assert.equal(store.get('orion/moon.base:8')?.stage, 'published');
   assert.equal(store.get('orion/rocket:7')?.stage, 'publishing');
@@ -257,7 +293,7 @@ test('LAN refresh fails closed on outage/stale snapshot; real scoped routes resu
   const gh = new FakeGitHub();
   const engine = new Engine(store, config, gh);
   const { at } = await api(t, engine);
-  const bootstrap = { ...scope, token: workerSecret };
+  const bootstrap = { ...scope, token: workerSecret, selection: selectionOf(config.instances.get('openchamber')!.snapshot) };
   const bindings = new SessionBindings(dir, bootstrap);
   let offline = false;
   let calls = 0;
@@ -316,6 +352,37 @@ test('LAN refresh fails closed on outage/stale snapshot; real scoped routes resu
   await engine.tick();
   assert.equal(store.get('orion/rocket:7')?.stage, 'published');
   assert.deepEqual([starts, sends], [1, 1]);
+});
+
+test('authenticated unapproved runtime cannot poll, even when the gateway leaves the old repo route unchanged', async (t) => {
+  const bindings = new SessionBindings(temp('unapproved-runtime', t), scope);
+  const original = config.instances.get('openchamber')!.snapshot;
+  let snapshot = original;
+  let polls = 0;
+  const fakeFetch = async (input: string | URL | Request) => {
+    if (String(input).endsWith('/config')) return Response.json(snapshot);
+    polls++;
+    return Response.json({ job: null });
+  };
+  const bootstrap = { ...scope, token: workerSecret };
+  const legacy = new RemoteGateway(bootstrap, bindings, fakeFetch);
+  await assert.rejects(legacy.refresh(), /runtime-approval-required/);
+  assert.deepEqual(selectionOf(await legacy.preview()), selectionOf(original));
+  await assert.rejects(legacy.next(), /gateway-config-unavailable/);
+  const accepted = new RemoteGateway({ ...bootstrap, selection: selectionOf(original) }, bindings, fakeFetch);
+  await accepted.refresh();
+  await accepted.next();
+  for (const runtime of [{ ...selectionOf(original), agent: 'build' },
+    { ...selectionOf(original), model: 'other/model' }, { model: original.model }]) {
+    snapshot = { ...original, agent: undefined, ...runtime, revision: '' };
+    snapshot.revision = digest(snapshot);
+    await assert.rejects(accepted.refresh(), /runtime-approval-required/);
+    await assert.rejects(accepted.next(), /gateway-config-unavailable/);
+  }
+  snapshot = original;
+  await accepted.refresh();
+  await accepted.next();
+  assert.equal(polls, 2);
 });
 
 test('old unowned database/journal fail closed; new active journal carries scope but no token', (t) => {

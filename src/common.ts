@@ -123,9 +123,10 @@ export const questionText = z.string().trim().min(8).max(500).refine((s) =>
 
 export const blockedReasons = {
   'base-branch-missing': 'The configured GitHub base branch was not found. Devbot will not fall back to another branch.',
+  'base-refresh-failed': 'Devbot could not verify the latest GitHub base as a fast-forward from intake. It did not use a stale or rewritten base. Check the branch and GitHub access before trying again.',
   'worktree-unavailable': 'The configured checkout, branch, or worktree could not be verified. Check the LAN worker.',
   'dispatch-unconfirmed': 'The pending turn could not be safely dispatched. Devbot will not replay it. Inspect OpenChamber before requesting a revision.',
-  'host-start-uncertain': 'OpenChamber session creation could not be confirmed. Devbot will not start a duplicate; check the LAN worker and OpenChamber.',
+  'host-start-uncertain': 'OpenChamber session creation could not be confirmed. Check that the selected model and primary agent are available in the worktree. Devbot will not substitute a selection or start a duplicate.',
   'needs-local-input': 'OpenChamber is waiting for local input or permission. Review the session in OpenChamber; Devbot will not grant permissions.',
   'session-unavailable': 'The saved OpenChamber session is unavailable. Devbot will not replace it.',
   'turn-uncertain': 'The turn did not return a current, recognized outcome. Review the session before requesting another revision.',

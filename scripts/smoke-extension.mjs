@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
@@ -18,9 +18,14 @@ const key = path.join(certDir, 'key.pem');
 execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', key, '-out', cert, '-days', '1',
   '-subj', '/CN=localhost', '-addext', 'subjectAltName=IP:127.0.0.1'], { stdio: 'ignore' });
 const gatewayToken = randomBytes(32).toString('base64url');
-const snapshot = { version: 1, instance: 'openchamber', revision: '', model: 'test/model', agent: 'devbot-builder',
-  pollSeconds: 3, turnMinutes: 45, repositories: [] };
-snapshot.revision = createHash('sha256').update(JSON.stringify(Object.fromEntries(Object.entries(snapshot).sort()))).digest('hex');
+const instance = 'openchamber';
+const setSelection = (selection) => {
+  const value = { version: 1, instance, revision: '', ...selection, pollSeconds: 3, turnMinutes: 45, repositories: [] };
+  value.revision = createHash('sha256').update(JSON.stringify(Object.fromEntries(Object.entries(value).sort()))).digest('hex');
+  return value;
+};
+const legacySelection = { model: 'test/model', agent: 'devbot-builder' };
+let snapshot = setSelection(legacySelection);
 let nextPoll = 0;
 let redirect = false;
 let targetVisits = 0;
@@ -66,7 +71,7 @@ let checks = 0;
 const eq = (...args) => { assert.equal(...args); checks++; };
 const deepEq = (...args) => { assert.deepEqual(...args); checks++; };
 async function until(fn) {
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 240; i++) {
     const value = await fn();
     if (value) return value;
     await setTimeout(25);
@@ -91,15 +96,29 @@ try {
   eq(targetVisits, 0);
   eq((await get()).configured, false);
   redirect = false;
-  const saved = await put(settings);
+  const pending = await put(settings);
+  eq(pending.status, 409);
+  deepEq(await pending.json(), { error: 'runtime-approval-required', selection: legacySelection });
+  eq((await get()).configured, false);
+  const filename = path.join(data, 'bootstrap-v1.json');
+  // Stand in for an existing extension upgrade, not a fresh install.
+  await writeFile(filename, JSON.stringify(settings), { mode: 0o600 });
+  await stop();
+  worker = start();
+  await ready();
+  await until(async () => (await get()).status === 'runtime-approval-required');
+  eq((await get()).configured, true);
+  eq(nextPoll, 0);
+  deepEq(JSON.parse(await readFile(filename, 'utf8')), settings);
+  const approved = { ...settings, selection: legacySelection };
+  const saved = await put(approved);
   eq(saved.status, 200);
   deepEq(await saved.json(), { configured: true, scope: { gateway: gatewayOrigin, instance: snapshot.instance }, status: 'checking' });
   await until(async () => nextPoll > 0 && (await get()).status === 'connected');
-  const filename = path.join(data, 'bootstrap-v1.json');
   eq((await stat(filename)).mode & 0o777, 0o600);
-  deepEq(JSON.parse(await readFile(filename, 'utf8')), settings);
+  deepEq(JSON.parse(await readFile(filename, 'utf8')), approved);
   eq((await put({ ...settings, token: randomBytes(32).toString('base64url') })).status, 422);
-  deepEq(JSON.parse(await readFile(filename, 'utf8')), settings);
+  deepEq(JSON.parse(await readFile(filename, 'utf8')), approved);
   eq((await fetch(`${api}/session-events`, { headers: auth, method: 'POST', body: '{}' })).status, 400);
   const event = {
     v: 1, requestId: 'smoke-request', event: {
@@ -119,10 +138,12 @@ try {
   // Exercise the shipped classic script and actual SDK wire against a fake
   // authenticated parent. Only the parent has the local service bearer.
   let receive;
-  let submit;
+  let submit, confirm, cancel;
   const wire = [];
-  const fields = Object.fromEntries(['gateway', 'instance', 'token', 'status', 'save'].map((id) =>
+  const fields = Object.fromEntries(['gateway', 'instance', 'token', 'status', 'save', 'confirm', 'cancel'].map((id) =>
     [`#${id}`, { value: '', textContent: '', disabled: id === 'save' }]));
+  fields['#confirm'].addEventListener = (kind, listener) => { if (kind === 'click') confirm = listener; };
+  fields['#cancel'].addEventListener = (kind, listener) => { if (kind === 'click') cancel = listener; };
   fields['#settings'] = { addEventListener(kind, listener) { if (kind === 'submit') submit = listener; } };
   class FrameMessage { constructor(source, data) { this.source = source; this.data = data; } }
   const host = { postMessage(message) {
@@ -158,6 +179,51 @@ try {
   eq(fields['#token'].value, '');
   deepEq(wire, [['GET', '/config'], ['PUT', '/config'], ['GET', '/config']]);
   eq(fields['#status'].textContent, 'Connection saved.');
+  snapshot = setSelection({ model: 'test/other', agent: 'existing-builder' });
+  await until(async () => (await get()).status === 'runtime-approval-required');
+  const pausedPoll = nextPoll;
+  fields['#token'].value = gatewayToken;
+  await submit({ preventDefault() {} });
+  eq(fields['#confirm'].hidden, false);
+  assert.match(fields['#status'].textContent, /test\/other.*existing-builder/); checks++;
+  eq(fields['#token'].value, '');
+  const previewWireCount = wire.length;
+  await submit({ preventDefault() {} }); // submitting again is not acceptance
+  eq(wire.length, previewWireCount);
+  cancel();
+  eq(fields['#confirm'].hidden, true);
+  eq(fields['#instance'].disabled, false);
+  deepEq(JSON.parse(await readFile(filename, 'utf8')), approved);
+  fields['#token'].value = gatewayToken;
+  await submit({ preventDefault() {} });
+  // The config changes after the panel shows the candidate but before confirming.
+  snapshot = setSelection({ model: 'test/other' });
+  await confirm();
+  eq(fields['#confirm'].hidden, false);
+  assert.match(fields['#status'].textContent, /test\/other.*OpenChamber default/); checks++;
+  deepEq(JSON.parse(await readFile(filename, 'utf8')), approved);
+  eq(nextPoll, pausedPoll);
+  await confirm();
+  await until(async () => nextPoll > pausedPoll && (await get()).status === 'connected');
+  deepEq(JSON.parse(await readFile(filename, 'utf8')), { ...settings, selection: { model: 'test/other' } });
+  eq(fields['#token'].value, '');
+  eq(fields['#confirm'].hidden, true);
+  const journal = path.join(data, 'active-turn.json');
+  const record = {
+    version: 1, scope: { gateway: gatewayOrigin, instance }, state: {
+      job: { id: randomUUID(), route: '1'.repeat(64), repo: 'fixture/repo', issue: 7,
+        branch: 'devbot/issue-7', base: 'main', rootSha: 'a'.repeat(40), expected: 'a'.repeat(40),
+        pull: null, session: null, worktree: null, kind: 'start', clean: true, text: 'fixture', dispatchRecorded: true },
+      mode: 'active', session: 'ses_fixture', worktree: '/fixture/tree', dispatched: Date.now(), bound: true,
+    },
+  };
+  await writeFile(journal, JSON.stringify(record), { mode: 0o600 });
+  snapshot = setSelection(legacySelection);
+  const locked = await put(approved);
+  eq(locked.status, 409);
+  deepEq(await locked.json(), { error: 'route-paused' });
+  deepEq(JSON.parse(await readFile(journal, 'utf8')), record);
+  deepEq(JSON.parse(await readFile(filename, 'utf8')), { ...settings, selection: { model: 'test/other' } });
   console.log(`Bundled extension loopback/TLS smoke: ${checks} assertions passed.`);
 } finally {
   await stop();

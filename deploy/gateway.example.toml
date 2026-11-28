@@ -7,8 +7,8 @@ id = "openchamber" # Optional; if supplied it must match the table name.
 token = "REPLACE_WITH_A_GENERATED_32_BYTE_BASE64URL_TOKEN"
 # Alternatively omit token and mount this file as a Compose secret:
 # tokenFile = "/run/secrets/instance_openchamber"
-model = "provider-id/model-id"
-agent = "devbot-builder"
+model = "provider-id/model-id" # Choose a concrete model available in OpenChamber, not Auto.
+# agent = "build" # Optional: existing primary-capable agent ID; omit to accept the OpenChamber default.
 pollSeconds = 5
 turnMinutes = 45
 
@@ -20,7 +20,7 @@ id = 123456789
 installation = 12345678
 label = "devbot"
 actors = ["maintainer-example"]
-# baseBranch = "staging" # Omit to resolve the GitHub default branch at intake.
+# baseBranch = "staging" # Default: select GitHub's default branch at intake; verify its tip again before first offer.
 worktreeRoot = "default"
 sshIdentity = "deploy-key" # For a private SSH origin; use "none" for public HTTPS.
 validator = "node"

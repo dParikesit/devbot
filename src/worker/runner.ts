@@ -5,7 +5,7 @@ import type { GuestSessionEventRequest, ServiceHost } from '@openchamber/sdk';
 import { z } from 'zod';
 import { directory, jobSchema, questionText, reportSchema, sessionId, issueUrl } from '../common.ts';
 import type { BlockReason, Job, Report } from '../common.ts';
-import { digest, revision, workerSnapshot } from '../control.ts';
+import { digest, revision, sameSelection, workerSnapshot } from '../control.ts';
 import type { WorkerSnapshot } from '../control.ts';
 import { sameScope, scopeOf, scopeSchema } from './config.ts';
 import type { Bootstrap, Scope } from './config.ts';
@@ -45,13 +45,18 @@ export class RemoteGateway implements Gateway {
     } finally { await reader.cancel().catch(() => {}); }
     return JSON.parse(Buffer.concat(chunks).toString());
   }
-  async refresh() {
-    this.snapshot = undefined;
-    this.offered = undefined;
+  async preview() {
     const snapshot = workerSnapshot.parse(await this.request('config', {}));
     if (snapshot.instance !== this.bootstrap.instance || digest({ ...snapshot, revision: '' }) !== snapshot.revision) {
       throw new Error('gateway-config-mismatch');
     }
+    return snapshot;
+  }
+  async refresh() {
+    this.snapshot = undefined;
+    this.offered = undefined;
+    const snapshot = await this.preview();
+    if (!sameSelection(this.bootstrap.selection, snapshot)) throw new RuntimeAcceptanceRequired();
     this.snapshot = snapshot;
     return snapshot;
   }
@@ -77,6 +82,9 @@ export class RemoteGateway implements Gateway {
 }
 export class GatewayError extends Error {
   constructor(readonly status: number) { super('gateway-request-failed'); }
+}
+export class RuntimeAcceptanceRequired extends Error {
+  constructor() { super('runtime-approval-required'); }
 }
 
 const bindingSchema = z.strictObject({ scope: scopeSchema, route: revision, session: sessionId, worktree: directory });
@@ -277,13 +285,16 @@ export class Runner {
       if (state.session) await this.host.send(state.session, promptFor(job));
       else {
         const started = await this.host.start({
-          prompt: promptFor(job), directory: state.worktree, title: titleFor(job), model: this.config.model, agent: this.config.agent,
+          prompt: promptFor(job), directory: state.worktree, title: titleFor(job), model: this.config.model,
+          ...(this.config.agent === undefined ? {} : { agent: this.config.agent }),
         });
         if (started.directory !== state.worktree || !sessionId.safeParse(started.sessionId).success
           || (state.session && state.session !== started.sessionId)) {
           this.block(state, 'host-start-uncertain');
           return;
         }
+        // 2.8.1 drops promptDispatched. The ID is only a binding, not evidence
+        // of a prompt or a reason to retry; reconciliation requires a current outcome.
         state.session = started.sessionId;
       }
     } catch {

@@ -81,7 +81,7 @@ test('webhook HMAC is over raw bytes; worker endpoints require separate bearer; 
   const writer = JSON.stringify(tag(7, human('writer')));
   assert.deepEqual(await (await hook(writer, sign(writer), 'writer')).json(), { status: 'accepted' });
   await engine.tick();
-  assert.equal(engine.next(), null);
+  assert.equal(await engine.next(), null);
   const wrongInstall = JSON.stringify({ ...tag(), installation: { id: 12 } });
   assert.deepEqual(await (await hook(wrongInstall, sign(wrongInstall), 'other-install')).json(), { status: 'ignored' });
   assert.deepEqual(await (await hook(raw, sign(raw), 'tag')).json(), { status: 'accepted' });
@@ -214,7 +214,7 @@ test('one SQLite-backed session survives a clarification restart, reconciles amb
   intake(engine, 'issue_comment', comment(13, '@my-devbot revise Make it blue.', 7), 'closed-issue-command');
   await engine.tick();
   assert.equal(store.get(key)?.stage, 'queued');
-  assert.equal(engine.next()?.session, 'ses_rocket');
+  assert.equal((await engine.next())?.session, 'ses_rocket');
 });
 
 function quickReady(engine: Engine, job: Job) {
@@ -232,7 +232,7 @@ async function interruptedTurn(t: TestContext, kind: 'answer' | 'revise') {
   const engine = new Engine(store, config, gh, time.now);
   intake(engine, 'issues', tag(), 'initial-before-interruption');
   await engine.tick();
-  const previous = engine.next()!;
+  const previous = (await engine.next())!;
   if (kind === 'answer') {
     assert.equal(engine.report({ id: previous.id, kind: 'dispatch' }), 'accepted');
     assert.equal(engine.report({ id: previous.id, kind: 'bound', worktree: '/local/worktree', session: 'ses_owned' }), 'accepted');
@@ -244,7 +244,7 @@ async function interruptedTurn(t: TestContext, kind: 'answer' | 'revise') {
     intake(engine, 'issue_comment', comment(1, '@my-devbot revise Add a seat.', 100, true), 'revision-before-interruption');
   }
   await engine.tick();
-  const job = engine.next()!;
+  const job = (await engine.next())!;
   assert.equal(job.kind, kind);
   assert.equal(job.dispatchRecorded, false);
   assert.equal(job.session, 'ses_owned');
@@ -299,7 +299,7 @@ async function interruptedTurn(t: TestContext, kind: 'answer' | 'revise') {
     assert.equal(store.get('orion/rocket:8')?.reason, 'agent-blocked');
     await runner.tick();
     assert.equal(observed.starts, 1);
-    assert.equal(engine.next(), null);
+    assert.equal(await engine.next(), null);
   };
   return { engine, store, gh, time, job, journal, gateway, reports, observed, worker, followingRuns,
     loseSendResponse() { failSend = true; },
@@ -335,7 +335,7 @@ test('crash just after journaling a revision claim, before reporting it, release
   };
   await assert.rejects(f.worker(f.gateway, crashAfterWrite).tick(), /before dispatch POST/);
   assert.equal(f.journal.read()?.mode, 'claiming');
-  assert.equal(f.engine.next()?.dispatchRecorded, false);
+  assert.equal((await f.engine.next())?.dispatchRecorded, false);
   assert.deepEqual(f.reports, []);
   const restarted = f.worker();
   await restarted.tick();
@@ -355,7 +355,7 @@ test('crash after the VPS records the claim but before its ACK never sends or bi
   } };
   await assert.rejects(f.worker(loseAck).tick(), /after commit but before ACK/);
   assert.equal(f.journal.read()?.mode, 'claiming');
-  assert.equal(f.engine.next()?.dispatchRecorded, true);
+  assert.equal((await f.engine.next())?.dispatchRecorded, true);
   assert.equal(f.engine.report({ id: f.job.id, kind: 'dispatch' }), 'stale');
   const restarted = f.worker();
   await restarted.tick();
@@ -377,7 +377,7 @@ test('crash after saving the claim ACK but before SDK send blocks without replay
     },
   };
   await assert.rejects(f.worker(f.gateway, crashAfterAck).tick(), /after ACK and before SDK send/);
-  assert.equal(f.engine.next()?.dispatchRecorded, true);
+  assert.equal((await f.engine.next())?.dispatchRecorded, true);
   const restarted = f.worker();
   await restarted.tick();
   assert.equal(f.store.get(key)?.stage, 'running');
@@ -443,8 +443,9 @@ test('failed binding cannot run past the turn deadline or stall the following is
   await f.followingRuns(restarted);
 });
 
-test('staging override is remotely required, persisted across config changes, and used for PR and explicit issue close', async (t) => {
-  const store = new Store(':memory:');
+test('first offer pins a staging fast-forward across concurrent polls and restart; publication and revisions use that pin', async (t) => {
+  const database = path.join(temp('first-offer', t), 'state.sqlite');
+  let store = new Store(database);
   t.after(() => store.close());
   const gh = new FakeGitHub();
   const time = clock();
@@ -452,25 +453,114 @@ test('staging override is remotely required, persisted across config changes, an
   let engine = new Engine(store, staging, gh, time.now);
   intake(engine, 'issues', tag(), 'missing-staging');
   await engine.tick();
-  assert.equal(engine.next(), null);
+  assert.equal(await engine.next(), null);
   assert.equal(store.get(key)?.reason, 'base-branch-missing');
   assert.ok([...gh.comments.values()].some((s) => s.includes('base branch `staging`')));
   assert.deepEqual([...gh.refs.keys()], ['main']);
-  gh.refs.set('staging', stageSha);
+  gh.refs.set('staging', rootSha);
   intake(engine, 'issues', tag(), 'new-staging-label');
   await engine.tick();
-  const job = engine.next()!;
+  assert.equal(store.get(key)?.job.rootSha, rootSha);
+  gh.refs.set('staging', stageSha);
+  const comparing = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let comparisons = 0;
+  gh.isAncestor = async (actualRepo, base, tip) => {
+    assert.equal(actualRepo.name, repo.name);
+    assert.deepEqual([base, tip], [rootSha, stageSha]);
+    comparisons++;
+    comparing.resolve();
+    await release.promise;
+    return true;
+  };
+  const first = engine.next(), duplicate = engine.next();
+  await comparing.promise;
+  assert.equal(store.get(key)?.stage, 'queued');
+  assert.equal(store.get(key)?.job.rootSha, rootSha);
+  assert.equal(store.get(key)?.job.expected, rootSha);
+  release.resolve();
+  const [job, sameJob] = await Promise.all([first, duplicate]);
+  assert.ok(job);
+  assert.deepEqual(job, sameJob);
+  assert.equal(comparisons, 1);
   assert.equal(job.base, 'staging');
   assert.equal(job.rootSha, stageSha);
+  assert.equal(job.expected, stageSha);
+  assert.equal(store.get(key)?.stage, 'running');
+  assert.equal(store.get(key)?.job.expected, stageSha);
+  gh.refs.set('staging', 'c'.repeat(40));
+  store.close();
+  store = new Store(database);
+  engine = new Engine(store, config, gh, time.now); // drop override; the selected branch and offered pin are unchanged
+  assert.deepEqual(await engine.next(), job);
   quickReady(engine, job);
-  engine = new Engine(store, config, gh, time.now); // drop override, active task still targets staging
   await engine.tick();
+  assert.deepEqual([...gh.commits.values()].map((commit) => commit.expected), [stageSha]);
   assert.equal(gh.pullMap.get(100)?.base, 'staging');
   assert.match(gh.pullMap.get(100)!.body, /https:\/\/github\.com\/orion\/rocket\/issues\/7/);
   assert.equal(gh.issues.get(7), false);
+  const beforeRevision = gh.ref.bind(gh);
+  gh.ref = async (repo, branch) => {
+    assert.notEqual(branch, 'staging', 'a revision must not refresh the selected GitHub base');
+    return beforeRevision(repo, branch);
+  };
+  intake(engine, 'issue_comment', comment(90, '@my-devbot revise Add another seat.', 100, true), 'staging-revision');
+  await engine.tick();
+  const revision = (await engine.next())!;
+  assert.equal(revision.kind, 'revise');
+  assert.equal(revision.rootSha, stageSha);
+  assert.equal(revision.expected, gh.pullMap.get(100)?.head);
+  assert.equal(revision.session, 'ses_owned');
+  assert.equal(engine.report({ id: revision.id, kind: 'blocked', reason: 'agent-blocked' }), 'accepted');
   intake(engine, 'issues', tag(8), 'new-default-label');
   await engine.tick();
-  assert.equal(engine.next()?.base, 'main');
+  assert.equal((await engine.next())?.base, 'main');
+});
+
+test('a deleted, rewritten or temporarily unavailable base fails closed without wedging the next queued issue', async (t) => {
+  for (const failure of ['deleted', 'rewritten', 'read error', 'compare error']) await t.test(failure, async (t) => {
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const gh = new FakeGitHub();
+    const time = clock();
+    const staging = { ...config, repositories: [{ ...repo, baseBranch: 'staging' }] };
+    let engine = new Engine(store, staging, gh, time.now);
+    gh.refs.set('staging', stageSha);
+    intake(engine, 'issues', tag(), `base-${failure}`);
+    await engine.tick();
+    time.progress();
+    engine = new Engine(store, config, gh, time.now); // Allow issue 8 on a different, healthy base.
+    intake(engine, 'issues', tag(8), 'unrelated');
+    await engine.tick();
+    const read = gh.ref.bind(gh);
+    gh.ref = async (repo, branch) => {
+      if (branch !== 'staging') return read(repo, branch);
+      if (failure === 'deleted') return null;
+      if (failure === 'read error') throw Error('unavailable');
+      return 'c'.repeat(40);
+    };
+    if (failure === 'compare error') gh.isAncestor = async () => { throw Error('unavailable'); };
+    assert.equal(await engine.next(), null);
+    const blocked = store.get(key);
+    assert.equal(blocked?.stage, 'blocked');
+    assert.equal(blocked?.reason, 'base-refresh-failed');
+    assert.equal(blocked?.job.rootSha, stageSha);
+    assert.equal(blocked?.dispatchRecorded, undefined);
+    assert.equal(blocked?.session, null);
+    const following = (await engine.next())!;
+    assert.equal(following.issue, 8);
+    assert.equal(gh.commits.size, 0);
+    await engine.tick();
+    assert.ok([...gh.comments.values()].some((body) => body.includes('Reapply the trigger label')));
+    assert.equal(engine.report({ id: following.id, kind: 'blocked', reason: 'agent-blocked' }), 'accepted');
+    gh.ref = read;
+    engine = new Engine(store, staging, gh, time.now);
+    intake(engine, 'issues', tag(), 'operator-relabel');
+    await engine.tick();
+    const retried = (await engine.next())!;
+    assert.notEqual(retried.id, blocked?.job.id);
+    assert.equal(retried.rootSha, stageSha);
+  });
 });
 
 test('a closed, missing, moved, or pre-existing foreign PR is never replaced or used to close an issue', async (t) => {
@@ -480,7 +570,7 @@ test('a closed, missing, moved, or pre-existing foreign PR is never replaced or 
   const engine = new Engine(store, config, gh, clock().now);
   intake(engine, 'issues', tag(), 'stale');
   await engine.tick();
-  const job = engine.next()!;
+  const job = (await engine.next())!;
   quickReady(engine, job);
   gh.pullMap.set(200, { number: 200, open: false, merged: false, branch: job.branch, base: job.base, headRepo: repo.name,
     baseRepo: repo.name, head: rootSha, author: 'human', body: '' });
@@ -491,7 +581,7 @@ test('a closed, missing, moved, or pre-existing foreign PR is never replaced or 
 
   intake(engine, 'issues', tag(8), 'known');
   await engine.tick();
-  const known = engine.next()!;
+  const known = (await engine.next())!;
   quickReady(engine, known);
   await engine.tick();
   assert.equal(store.get('orion/rocket:8')?.pull, 101);
@@ -499,15 +589,15 @@ test('a closed, missing, moved, or pre-existing foreign PR is never replaced or 
   gh.pullMap.delete(101);
   intake(engine, 'issue_comment', comment(51, '@my-devbot revise Fix it.', 101, true), 'missing');
   await engine.tick();
-  assert.equal(engine.next(), null);
+  assert.equal(await engine.next(), null);
   gh.pullMap.set(101, { ...prior, open: false });
   intake(engine, 'issue_comment', comment(52, '@my-devbot revise Fix it.', 8), 'closed');
   await engine.tick();
-  assert.equal(engine.next(), null);
+  assert.equal(await engine.next(), null);
   gh.pullMap.set(101, { ...prior, head: rootSha });
   intake(engine, 'issue_comment', comment(53, '@my-devbot revise Fix it.', 101, true), 'moved');
   await engine.tick();
-  assert.equal(engine.next(), null);
+  assert.equal(await engine.next(), null);
   assert.equal(gh.commits.size, 1);
   assert.equal(gh.writes.filter((item) => item === 'create-pull').length, 1);
 });
@@ -553,7 +643,7 @@ test('the VPS dispatch marker survives loss of the LAN journal and prevents a se
   const engine = new Engine(store, config, gh, time.now);
   intake(engine, 'issues', tag(), 'lost-journal');
   await engine.tick();
-  const job = engine.next()!;
+  const job = (await engine.next())!;
   assert.equal(engine.report({ id: job.id, kind: 'dispatch' }), 'accepted');
   assert.equal(engine.report({ id: job.id, kind: 'dispatch' }), 'stale');
   const runner = new Runner(new FileJournal(dir), {
@@ -572,7 +662,7 @@ test('the VPS dispatch marker survives loss of the LAN journal and prevents a se
   time.progress();
   await runner.tick();
   assert.equal(store.get(key)?.reason, 'host-start-uncertain');
-  assert.equal(engine.next(), null);
+  assert.equal(await engine.next(), null);
   assert.equal(gh.commits.size, 0);
 });
 
@@ -584,7 +674,7 @@ test('exhausted publication can be retried by a writer without recutting a branc
   const engine = new Engine(store, config, gh, time.now);
   intake(engine, 'issues', tag(), 'close-retry');
   await engine.tick();
-  const job = engine.next()!;
+  const job = (await engine.next())!;
   gh.closeError = true;
   quickReady(engine, job);
   for (let i = 0; i < 8; i++) { await engine.tick(); time.progress(); }
@@ -602,6 +692,7 @@ test('exhausted publication can be retried by a writer without recutting a branc
 test('App uses signed JWT and a per-repository installation token with explicitly narrowed permissions', async () => {
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   let tokenCalls = 0;
+  let compare: unknown = { status: 'ahead', base_commit: { sha: rootSha }, merge_base_commit: { sha: rootSha } };
   const fetcher: typeof fetch = async (input, init) => {
     assert.ok(typeof input === 'string' && input.startsWith('https://api.github.com/'));
     const bearer = new Headers(init?.headers).get('authorization')!;
@@ -620,10 +711,21 @@ test('App uses signed JWT and a per-repository installation token with explicitl
       return Response.json({ token: 'test-fixture-token', expires_at: new Date(Date.now() + 3_600_000).toISOString() });
     }
     assert.equal(bearer, 'Bearer test-fixture-token');
+    if (input.includes('/compare/')) {
+      assert.equal(input, `https://api.github.com/repos/orion/rocket/compare/${rootSha}...${stageSha}?per_page=1`);
+      assert.equal(init?.method, 'GET');
+      return compare ? Response.json(compare) : new Response(null, { status: 404 });
+    }
     return Response.json({ permission: 'write', role_name: input.includes('/writer/') ? 'write' : 'maintain' });
   };
   const app = new GitHubApp(config.appId, privateKey, config.botLogin, fetcher);
   assert.deepEqual(await app.permission(repo, 'writer'), { write: true, maintain: false });
   assert.deepEqual(await app.permission(repo, 'maintainer'), { write: true, maintain: true });
+  assert.equal(await app.isAncestor(repo, rootSha, stageSha), true);
+  for (const result of [null, { status: 'diverged', base_commit: { sha: rootSha }, merge_base_commit: { sha: rootSha } },
+    { status: 'ahead', base_commit: { sha: rootSha }, merge_base_commit: { sha: stageSha } }]) {
+    compare = result;
+    assert.equal(await app.isAncestor(repo, rootSha, stageSha), false);
+  }
   assert.equal(tokenCalls, 1);
 });

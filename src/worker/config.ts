@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { z } from 'zod';
-import { instanceId, instanceToken } from '../control.ts';
+import { instanceId, instanceToken, runtimeSelection } from '../control.ts';
 import { readPrivate, writePrivate } from './private-files.ts';
 
 const gatewayOrigin = z.url({ protocol: /^https$/ }).max(512).refine((value) => {
@@ -9,7 +9,8 @@ const gatewayOrigin = z.url({ protocol: /^https$/ }).max(512).refine((value) => 
 }).transform((v) => new URL(v).origin);
 export const scopeSchema = z.strictObject({ gateway: gatewayOrigin, instance: instanceId });
 export type Scope = z.infer<typeof scopeSchema>;
-export const bootstrapSchema = scopeSchema.extend({ token: instanceToken });
+// Old files still load, but polling needs explicit acceptance in the local panel.
+export const bootstrapSchema = scopeSchema.extend({ token: instanceToken, selection: runtimeSelection.optional() });
 export type Bootstrap = z.infer<typeof bootstrapSchema>;
 export const sameScope = (a: Scope, b: Scope) => a.gateway === b.gateway && a.instance === b.instance;
 export const scopeOf = ({ gateway, instance }: Scope): Scope => ({ gateway, instance });

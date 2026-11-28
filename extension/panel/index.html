@@ -21,8 +21,10 @@
     <label>Instance ID <input id="instance" type="text" placeholder="openchamber" pattern="[a-z][a-z0-9_\-]{0,63}" maxlength="64" spellcheck="false" required></label>
     <label>Instance token <input id="token" type="password" autocomplete="new-password" spellcheck="false" maxlength="43" required></label>
     <button type="submit" disabled id="save">Verify and save</button>
+    <button type="button" hidden id="confirm">Confirm selection and save</button>
+    <button type="button" hidden id="cancel">Cancel confirmation</button>
   </form>
-  <p>Enter a fresh token for every save. Devbot never displays the saved token.</p>
+  <p>Enter the instance token to verify. Review and confirm new model or agent selections here. Devbot never displays the saved token.</p>
   <script src="./main.js"></script>
 </body>
 </html>

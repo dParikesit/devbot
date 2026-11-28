@@ -29,9 +29,20 @@ export const instanceToken = z.string().regex(/^[A-Za-z0-9_-]{43}$/).refine((s) 
   return bytes.length === 32 && bytes.toString('base64url') === s && new Set(bytes).size >= 20
     && !hasSequence(bytes) && !hasSequence([...s].map((c) => c.charCodeAt(0)));
 });
+const selectionFields = {
+  // Keep the provider explicit; OpenChamber Auto can route the prompt to a different agent.
+  model: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.:@-]+(?:\/[A-Za-z0-9_.:@-]+)*$/).max(200)
+    .refine((s) => s !== 'openchamber/auto' && !s.split('/').some((part) => part === '.' || part === '..')),
+  agent: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/).optional(),
+};
+export const runtimeSelection = z.strictObject(selectionFields);
+export type RuntimeSelection = z.infer<typeof runtimeSelection>;
+export const selectionOf = ({ model, agent }: RuntimeSelection): RuntimeSelection => ({
+  model, ...(agent === undefined ? {} : { agent }),
+});
+export const sameSelection = (a: RuntimeSelection | undefined, b: RuntimeSelection) => a?.model === b.model && a.agent === b.agent;
 export const runtimeFields = {
-  model: z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.:/-]+$/).max(200),
-  agent: z.literal('devbot-builder').default('devbot-builder'),
+  ...selectionFields,
   pollSeconds: z.number().int().min(3).max(60).default(5),
   turnMinutes: z.number().int().min(3).max(120).default(45),
 };

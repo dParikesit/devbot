@@ -17,6 +17,7 @@ botLogin = "my-devbot[bot]"
 id = "openchamber"
 token = "${workerSecret}"
 model = "test/model"
+agent = "devbot-builder"
 [repo.Orion.Rocket]
 remote = "ORION/ROCKET"
 local = "/lan/rocket"
@@ -39,6 +40,7 @@ export const temp = (name: string, t: { after(fn: () => void): unknown }) => {
 
 export class FakeGitHub implements GitHub {
   refs = new Map<string, string>([['main', rootSha]]);
+  comparisons = new Map<string, boolean>();
   issues = new Map<number, boolean>([[7, true], [8, true], [9, true]]);
   pullMap = new Map<number, Pull>();
   comments = new Map<string, string>();
@@ -56,6 +58,7 @@ export class FakeGitHub implements GitHub {
   }
   async defaultBranch() { return 'main'; }
   async ref(_repo: Repository, branch: string) { return this.refs.get(branch) ?? null; }
+  async isAncestor(_repo: Repository, base: string, tip: string) { return this.comparisons.get(`${base}...${tip}`) === true; }
   async createRef(_repo: Repository, branch: string, base: string) {
     if (this.refs.has(branch)) throw Error('already exists');
     this.refs.set(branch, base);

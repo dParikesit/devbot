@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
+import { createServiceHost, OPENCHAMBER_HOST_CALLBACK_URL_ENV, SERVICE_HOST_PATH } from '@openchamber/sdk';
 import type { GuestSessionEventRequest } from '@openchamber/sdk';
+import { serviceHostCallSchema } from '@openchamber/sdk/schemas';
 import type { Job, Report } from '../src/common.ts';
+import { Engine } from '../src/gateway/engine.ts';
+import { Store } from '../src/gateway/store.ts';
+import { takeEvent } from '../src/gateway/webhook.ts';
 import { GitWork, normalizeOrigin, WorkError } from '../src/worker/git.ts';
 import { FileJournal, Runner, readOutcome } from '../src/worker/runner.ts';
 import type { Gateway } from '../src/worker/runner.ts';
-import { repo, rootSha, scope, temp } from './fixtures.ts';
+import { config, FakeGitHub, repo, rootSha, scope, temp } from './fixtures.ts';
 
 const makeJob = (sha = rootSha): Job => ({
   id: randomUUID(), route: repo.route, repo: 'orion/rocket', issue: 7, branch: 'devbot/issue-7', base: 'staging', rootSha: sha,
@@ -44,15 +52,17 @@ test('real Git worktree uses the mapped clone and pinned staging commit, leaves 
   }).trim();
   const g = (args: string[], input?: string) => git(source, args, input);
   g(['init', '--quiet', '--initial-branch=personal']);
-  const synthesize = (contents: string) => {
+  const synthesize = (contents: string, parent?: string) => {
     const blob = g(['hash-object', '-w', '--stdin'], contents);
     const tree = g(['mktree'], `100644 blob ${blob}\tresult.txt\n`);
     // Detached synthetic object in this temporary fixture only. No commit in a real repository.
     return g(['hash-object', '-w', '-t', 'commit', '--stdin'],
-      `tree ${tree}\nauthor Test Fixture <fixture@example.org> 1700000000 +0000\ncommitter Test Fixture <fixture@example.org> 1700000000 +0000\n\nTemporary fixture\n`);
+      `tree ${tree}\n${parent ? `parent ${parent}\n` : ''}author Test Fixture <fixture@example.org> 1700000000 +0000\ncommitter Test Fixture <fixture@example.org> 1700000000 +0000\n\nTemporary fixture\n`);
   };
   const personal = synthesize('personal checkout\n');
-  const staging = synthesize('staging baseline\n');
+  const intakePin = synthesize('staging at intake\n');
+  const staging = synthesize('staging at first offer\n', intakePin);
+  const later = synthesize('staging advanced after first offer\n', staging);
   g(['update-ref', 'refs/heads/personal', personal]);
   g(['read-tree', personal]);
   g(['checkout-index', '--all']);
@@ -63,14 +73,35 @@ test('real Git worktree uses the mapped clone and pinned staging commit, leaves 
   const validator = path.join(root, 'validate');
   writeFileSync(validator, '#!/bin/sh -eu\ntest ! -e "$1/.git"\ntest "$(cat "$1/result.txt")" = "verified"\ntest -z "${GITHUB_TOKEN:-}"\n',
     { mode: 0o700 });
-  const job = makeJob(staging);
+  const gh = new FakeGitHub();
+  gh.refs.set('staging', intakePin);
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const engine = new Engine(store, { ...config, repositories: [{ ...repo, baseBranch: 'staging' }] }, gh);
+  const intake = takeEvent('issues', {
+    action: 'labeled', sender: { login: 'maintainer', type: 'User' }, label: { name: 'devbot' },
+    repository: { full_name: repo.name, id: repo.id }, installation: { id: repo.installation },
+    issue: { number: 7, title: 'Fixture', body: 'Fix it.', state: 'open' },
+  }, engine.config, 'fixture-intake');
+  assert.ok(intake);
+  assert.equal(store.accept('fixture-intake', intake, 0), 'accepted');
+  await engine.tick();
+  assert.equal(store.get('orion/rocket:7')?.job.rootSha, intakePin);
+  gh.refs.set('staging', staging);
+  gh.comparisons.set(`${intakePin}...${staging}`, true);
+  const job = (await engine.next(scope.instance))!;
+  assert.equal(job.rootSha, staging);
+  assert.equal(job.expected, staging);
+  gh.refs.set('staging', later);
+  let fetchedTip: string | undefined;
   let fetches = 0;
   const work = new GitWork(mapping, data, async (cwd, remote, refspec) => {
     fetches++;
     assert.equal(cwd, source);
     assert.equal(remote, 'git@github.com:orion/rocket.git');
     assert.match(refspec, /^\+refs\/heads\/(?:staging|devbot\/issue-7):refs\/devbot\/fetched\/7$/);
-    g(['update-ref', 'refs/devbot/fetched/7', refspec.includes('/staging:') ? staging : published]);
+    if (!fetchedTip) throw Error('remote branch missing');
+    g(['update-ref', 'refs/devbot/fetched/7', refspec.includes('/staging:') ? fetchedTip : published]);
   }, validator);
   await assert.rejects(work.prepare(job), new WorkError('worktree-unavailable'));
   assert.equal(fetches, 0);
@@ -79,28 +110,44 @@ test('real Git worktree uses the mapped clone and pinned staging commit, leaves 
   const key = path.join(data, 'ssh/orion/rocket');
   mkdirSync(path.dirname(key), { recursive: true, mode: 0o700 });
   writeFileSync(key, 'fixture (never passed to ssh)', { mode: 0o600 });
+  const status = g(['status', '--porcelain']);
+  // A stale private ref must not mask a fetch failure; a moved remote must not be used either.
+  g(['update-ref', 'refs/devbot/fetched/7', staging]);
+  await assert.rejects(work.prepare(job), new WorkError('worktree-unavailable'));
+  fetchedTip = personal;
+  await assert.rejects(work.prepare(job), new WorkError('worktree-unavailable'));
+  assert.equal(g(['worktree', 'list', '--porcelain']).includes('devbot/issue-7'), false);
+  fetchedTip = later;
   const worktree = await work.prepare(job);
   assert.equal(path.dirname(worktree), path.join(data, 'worktrees/fixture'));
-  assert.equal(fetches, 1);
+  assert.equal(fetches, 3);
   assert.equal(git(worktree, ['branch', '--show-current']), 'devbot/issue-7');
   assert.equal(git(worktree, ['rev-parse', 'HEAD']), staging);
   assert.equal(g(['branch', '--show-current']), 'personal');
   assert.equal(g(['rev-parse', 'HEAD']), personal);
+  assert.equal(g(['status', '--porcelain']), status);
   assert.equal(readFileSync(path.join(source, 'result.txt'), 'utf8'), 'maintainer edits left untouched\n');
-  assert.equal(readFileSync(path.join(worktree, 'result.txt'), 'utf8'), 'staging baseline\n');
+  assert.equal(readFileSync(path.join(worktree, 'result.txt'), 'utf8'), 'staging at first offer\n');
   await assert.rejects(work.verifyAndValidate(job, worktree), new WorkError('no-changes'));
   writeFileSync(path.join(worktree, 'result.txt'), 'wrong\n');
   await assert.rejects(work.verifyAndValidate(job, worktree), new WorkError('validation-failed'));
   writeFileSync(path.join(worktree, 'result.txt'), 'verified\n');
-  assert.deepEqual(await work.verifyAndValidate(job, worktree), [
+  const changes = await work.verifyAndValidate(job, worktree);
+  assert.deepEqual(changes, [
     { path: 'result.txt', contents: Buffer.from('verified\n').toString('base64') },
   ]);
   assert.equal(git(worktree, ['diff', '--cached', '--name-only']), '');
   assert.equal(git(worktree, ['rev-parse', 'HEAD']), staging);
-  const published = synthesize('verified\n');
+  assert.equal(engine.report(scope.instance, { id: job.id, kind: 'dispatch' }), 'accepted');
+  assert.equal(engine.report(scope.instance, { id: job.id, kind: 'bound', session: 'ses_owned', worktree }), 'accepted');
+  assert.equal(engine.report(scope.instance, { id: job.id, kind: 'ready', expected: job.expected, changes }), 'accepted');
+  await engine.tick();
+  assert.equal(gh.pullMap.get(100)?.base, 'staging');
+  assert.equal([...gh.commits.values()][0]?.expected, staging);
+  const published = synthesize('verified\n', staging);
   const revise: Job = { ...job, id: randomUUID(), kind: 'revise', expected: published, pull: 100, session: 'ses_owned', worktree };
   assert.equal(await work.prepare(revise), worktree);
-  assert.equal(fetches, 2);
+  assert.equal(fetches, 4);
   await assert.rejects(work.verifyAndValidate(revise, worktree), new WorkError('no-changes'));
   mkdirSync(path.join(worktree, '.github'));
   writeFileSync(path.join(worktree, '.github', 'automation.yml'), 'unsafe');
@@ -116,6 +163,90 @@ test('strict outcome parser rejects old nonce, extra text, unbounded findings an
     const line = 'DEVBOT_OUTCOME ' + JSON.stringify({ turn: job.id, state: 'question', question });
     assert.equal(readOutcome(line, job.id), null);
   }
+});
+
+test('the fixed-path host validator example runs a named fixture suite and fails on missing or failing tests', (t) => {
+  const snapshot = temp('validator-example', t);
+  const acceptance = path.join(snapshot, 'test/acceptance.test.mjs');
+  const validate = () => execFileSync('/bin/sh', [path.resolve('deploy/devbot-validate-node-host'), snapshot], {
+    env: { PATH: `${path.dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin` }, stdio: 'pipe',
+  });
+  assert.throws(validate);
+  mkdirSync(path.dirname(acceptance));
+  writeFileSync(acceptance, `import { test } from 'node:test';
+import assert from 'node:assert/strict';
+test('synthetic acceptance', () => assert.equal(process.env.CI, 'true'));
+`);
+  assert.match(validate().toString(), /pass 1\b/);
+  writeFileSync(acceptance, "import { test } from 'node:test'; test('synthetic failure', () => { throw Error('fail'); });");
+  assert.throws(validate);
+});
+
+test('real 2.8.1 SDK wire keeps explicit selectors, omits only the default agent, and never replays an unconfirmed start', async (t) => {
+  for (const [description, runtime, failure] of [
+    ['named agent', { model: 'openai/gpt-6.2-sol-ultrafast', agent: 'Existing.build' }, undefined],
+    ['host default agent', { model: 'test/model' }, undefined],
+    ['unknown agent', { model: 'test/model', agent: 'missing' }, 'Unknown agent'],
+    ['subagent', { model: 'test/model', agent: 'hidden-helper' }, 'Agent is a subagent'],
+    ['unknown model', { model: 'test/missing', agent: 'devbot-builder' }, 'Unknown model'],
+  ] as const) await t.test(description, async (t) => {
+    const job = makeJob();
+    const worktree = '/local/worktree';
+    const wire: unknown[] = [];
+    const seen: Report[] = [];
+    const server = createServer(async (req, res) => {
+      assert.equal(req.url, SERVICE_HOST_PATH);
+      assert.equal(req.headers.authorization, 'Bearer synthetic-service-token');
+      let raw = '';
+      for await (const piece of req) raw += piece;
+      const original = JSON.parse(raw);
+      const call = serviceHostCallSchema.parse(original);
+      switch (call.method) {
+        case 'sessions.start':
+          wire.push(original.input);
+          if (failure) {
+            res.writeHead(400).end(JSON.stringify({ error: { code: 'OPENCHAMBER_HOST_FAILED', message: failure } }));
+          } else {
+            // The 2.8.1 guest callback projects this response even when the internal
+            // session creation result has promptDispatched: false.
+            res.writeHead(200).end(JSON.stringify({ result: { sessionId: 'ses_created', directory: worktree } }));
+          }
+          break;
+        case 'sessions.status': res.end(JSON.stringify({ result: { status: 'idle' } })); break;
+        case 'sessions.lastReply': res.end(JSON.stringify({ result: { reply: resultLine(makeJob(), 'ready') } })); break;
+        default: assert.fail(`unexpected SDK call ${call.method}`);
+      }
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => server.close());
+    const host = createServiceHost({ env: {
+      [OPENCHAMBER_HOST_CALLBACK_URL_ENV]: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+      OPENCHAMBER_SERVICE_TOKEN: 'synthetic-service-token',
+    } });
+    const gateway: Gateway = {
+      async next() { return { ...job, dispatchRecorded: seen.length > 0 }; },
+      async report(value) { seen.push(value); return 'accepted'; },
+    };
+    const work = {
+      async prepare() { return worktree; },
+      async verifyAndValidate(): Promise<never> { assert.fail('a session ID alone cannot authorize validation'); },
+    };
+    const journal = new FileJournal(temp('sdk-selection', t), scope);
+    let now = Date.now();
+    const createRunner = () => new Runner(journal, gateway, host.sessions, work, { ...runtime, turnMinutes: 45 }, () => now);
+    await createRunner().tick();
+    now += 65_000;
+    await createRunner().tick();
+    assert.deepEqual(wire, [{
+      ...runtime, directory: worktree, title: `Devbot ${job.repo} #${job.issue} [${job.id}]`,
+      prompt: (wire[0] as { prompt: string }).prompt,
+    }]);
+    assert.deepEqual(seen.map((r) => r.kind), failure ? ['dispatch', 'blocked'] : ['dispatch', 'bound', 'blocked']);
+    assert.deepEqual(seen.at(-1), {
+      id: job.id, kind: 'blocked', reason: failure ? 'host-start-uncertain' : 'turn-uncertain',
+    });
+  });
 });
 
 test('restart after ambiguous SDK start never creates a second session; unrelated callbacks are ignored', async (t) => {

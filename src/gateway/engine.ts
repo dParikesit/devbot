@@ -11,11 +11,14 @@ const retryDelay = (attempts: number) => Math.min(300_000, 2_000 * (2 ** Math.mi
 const marker = (id: string) => `<!-- devbot:${id} -->`;
 const prMarker = (task: Task) => marker(`issue:${task.repoId}:${task.issue}`);
 const keyFor = (repo: string, issue: number) => `${repo}:${issue}`;
+const refreshInitialBase = (task: Task) => task.job.kind === 'start' && !task.dispatchRecorded
+  && !task.session && !task.worktree && !task.pull && !task.head;
 class StalePull extends Error {}
 class MissingBase extends Error {}
 
 export class Engine {
   private ticking = false;
+  private readonly offering = new Map<string, Promise<Job | null>>();
   private readonly routes: string;
   private readonly routesByInstance: ReadonlyMap<string, string>;
   constructor(
@@ -50,7 +53,7 @@ export class Engine {
     delete task.publication;
     this.save(task);
     const mention = this.config.botLogin.slice(0, -5);
-    const relabel = reason === 'dispatch-unconfirmed' && !task.session && !task.dispatchRecorded;
+    const relabel = (reason === 'dispatch-unconfirmed' || reason === 'base-refresh-failed') && !task.session && !task.dispatchRecorded;
     this.post(task, reason, `Devbot paused. ${blockedReasons[reason]}${reason === 'publish-failed'
       ? ` Reply with \`@${mention} retry\` to retry publishing the same validated change.` : relabel
         ? ' No session was dispatched for this issue. Reapply the trigger label to try again.' : ''}`);
@@ -97,7 +100,7 @@ export class Engine {
       const key = keyFor(repo.name, event.number);
       const prior = this.store.get(key);
       if (prior && (!this.repoFor(prior) || prior.stage !== 'blocked' || prior.session || prior.dispatchRecorded
-        || !['base-branch-missing', 'worktree-unavailable', 'dispatch-unconfirmed'].includes(prior.reason ?? ''))) return;
+        || !['base-branch-missing', 'base-refresh-failed', 'worktree-unavailable', 'dispatch-unconfirmed'].includes(prior.reason ?? ''))) return;
       if (!(await this.gh.permission(repo, event.actor)).maintain) return;
       const issue = await this.gh.issue(repo, event.number);
       if (!issue?.open || !issue.labels.includes(repo.label)) return;
@@ -167,21 +170,56 @@ export class Engine {
     };
   }
 
-  next(instance: string): Job | null {
+  async next(instance: string): Promise<Job | null> {
     const routes = this.routesByInstance.get(instance);
     if (!routes) return null;
+    const inFlight = this.offering.get(instance);
+    if (inFlight) return inFlight;
+    const offer = this.offer(routes);
+    this.offering.set(instance, offer);
+    try { return await offer; } finally { this.offering.delete(instance); }
+  }
+
+  private async offer(routes: string): Promise<Job | null> {
+    const forWorker = (task: Task): Job => ({
+      ...task.job, dispatchRecorded: !!task.dispatchRecorded,
+      ...(task.session && task.worktree ? { knownSession: task.session, knownWorktree: task.worktree } : {}),
+    });
+    const running = this.store.first('running', routes);
+    if (running) return this.repoFor(running) ? forWorker(running) : null;
+    const task = this.store.first('queued', routes);
+    const repo = task && this.repoFor(task);
+    if (!task || !repo) return null;
+
+    const refresh = refreshInitialBase(task);
+    let root: string | null = null;
+    if (refresh) {
+      const { base, rootSha } = task.job;
+      try {
+        const tip = await this.gh.ref(repo, base);
+        if (tip && (tip === rootSha || await this.gh.isAncestor(repo, rootSha, tip))) root = tip;
+      } catch { /* Missing, divergent, or unavailable: never offer the intake pin as fallback. */ }
+    }
+
     return this.store.atomic(() => {
-      const offer = (task: Task): Job => ({
-        ...task.job, dispatchRecorded: !!task.dispatchRecorded,
-        ...(task.session && task.worktree ? { knownSession: task.session, knownWorktree: task.worktree } : {}),
-      });
       const running = this.store.first('running', routes);
-      if (running) return this.repoFor(running) ? offer(running) : null;
-      const task = this.store.first('queued', routes);
-      if (!task || !this.repoFor(task)) return null;
-      task.stage = 'running';
-      this.save(task);
-      return offer(task);
+      if (running) return this.repoFor(running) ? forWorker(running) : null;
+      const queued = this.store.first('queued', routes);
+      // The network read was outside the transaction; recheck the same owned queued turn under the lock.
+      if (!queued || this.repoFor(queued) !== repo || queued.job.id !== task.job.id
+        || queued.job.base !== task.job.base || queued.job.rootSha !== task.job.rootSha
+        || queued.job.expected !== task.job.expected || refreshInitialBase(queued) !== refresh) return null;
+      if (refresh) {
+        if (!root) {
+          this.clearJobText(queued);
+          this.block(queued, 'base-refresh-failed');
+          return null;
+        }
+        queued.job.rootSha = queued.job.expected = root;
+      }
+      queued.stage = 'running';
+      this.save(queued);
+      return forWorker(queued);
     });
   }
 
