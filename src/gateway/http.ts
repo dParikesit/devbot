@@ -1,11 +1,7 @@
 import { createServer } from 'node:http';
-import { z } from 'zod';
-import { MAX_REPORT, MAX_WEBHOOK, HttpError, body, cleanupReport, json, nonce, parseJson, reportSchema, sameSecret } from '../common.ts';
+import { MAX_REPORT, MAX_WEBHOOK, HttpError, body, cleanupProtocol, cleanupReportSchema, json, parseJson, reportSchema, sameSecret } from '../common.ts';
 import type { Engine } from './engine.ts';
 import { takeEvent, verifyWebhook } from './webhook.ts';
-
-const cleanupCheck = z.strictObject({ kind: z.literal('cleanup-check'), id: nonce });
-const cleanupPoll = z.strictObject({ cleanup: z.literal(1) });
 
 export function gatewayServer(engine: Engine, webhookSecret: string) {
   let pending = 0;
@@ -41,17 +37,20 @@ export function gatewayServer(engine: Engine, webhookSecret: string) {
         if (req.headers['x-devbot-config'] !== identity.snapshot.revision) throw new HttpError(409, 'stale-config');
         if (path === '/worker/v1/next') {
           const raw = await body(req, 1024);
-          const capable = raw.length > 0 && cleanupPoll.safeParse(parseJson(raw)).success;
+          const wantsCleanup = !!raw.length && (parseJson(raw) as { cleanup?: unknown } | null)?.cleanup === cleanupProtocol;
           const job = await engine.next(identity.snapshot.instance);
-          const cleanup = capable && !job && await engine.nextCleanup(identity.snapshot.instance);
-          return json(res, 200, { job, ...(cleanup ? { cleanup } : {}) });
+          return json(res, 200, { job, ...(!job && wantsCleanup ? { cleanup: await engine.nextCleanup(identity.snapshot.instance) } : {}) });
         }
-        const payload = parseJson(await body(req, MAX_REPORT));
-        const check = cleanupCheck.safeParse(payload);
-        if (check.success) return json(res, 200, { current: await engine.confirmCleanup(identity.snapshot.instance, check.data.id) });
-        const ack = cleanupReport.safeParse(payload);
-        if (ack.success) return json(res, 200, { status: engine.reportCleanup(identity.snapshot.instance, ack.data.id, ack.data.result) });
-        const report = reportSchema.safeParse(payload);
+        const value = parseJson(await body(req, MAX_REPORT));
+        const cleanup = cleanupReportSchema.safeParse(value);
+        if (cleanup.success) {
+          const { data } = cleanup;
+          const status = data.kind === 'cleanup-claim'
+            ? await engine.claimCleanup(identity.snapshot.instance, data.id, data.tree)
+            : engine.reportCleanup(identity.snapshot.instance, data.id, data.result);
+          return json(res, 200, { status });
+        }
+        const report = reportSchema.safeParse(value);
         if (!report.success) throw new HttpError(400, 'invalid-report');
         const result = engine.report(identity.snapshot.instance, report.data);
         return json(res, result === 'invalid' ? 409 : 200, { status: result });

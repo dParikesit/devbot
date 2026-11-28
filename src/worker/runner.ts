@@ -3,19 +3,23 @@ import path from 'node:path';
 import { ServiceHostError } from '@openchamber/sdk';
 import type { GuestSessionEventRequest, ServiceHost } from '@openchamber/sdk';
 import { z } from 'zod';
-import { agentBlockCauses, cleanupSchema, directory, jobSchema, questionText, reportSchema, sessionId, issueUrl } from '../common.ts';
-import type { BlockReason, Cleanup, Job, Report } from '../common.ts';
+import { agentBlockCauses, cleanupProtocol, cleanupSchema, directory, jobSchema, questionText, reportSchema, sessionId, issueUrl } from '../common.ts';
+import type { BlockReason, Cleanup, CleanupResult, Job, Report } from '../common.ts';
 import { digest, revision, sameSelection, workerSnapshot } from '../control.ts';
 import type { WorkerSnapshot } from '../control.ts';
 import { sameScope, scopeOf, scopeSchema } from './config.ts';
 import type { Bootstrap, Scope } from './config.ts';
 import { readPrivate, writePrivate } from './private-files.ts';
 import { WorkError } from './git.ts';
-import type { GitWork, Work } from './git.ts';
+import type { Work } from './git.ts';
 
 export interface Gateway {
-  next(): Promise<Job | null>;
+  next(includeCleanup?: boolean): Promise<Job | null>;
   report(value: Report): Promise<'accepted' | 'stale'>;
+  cleanupOffer?(): Cleanup | undefined;
+  ownsCleanup?(job: Cleanup): boolean;
+  claimCleanup?(job: Cleanup): Promise<boolean>;
+  reportCleanup?(job: Cleanup, result: CleanupResult): Promise<void>;
 }
 
 export class RemoteGateway implements Gateway {
@@ -62,11 +66,17 @@ export class RemoteGateway implements Gateway {
     this.snapshot = snapshot;
     return snapshot;
   }
-  async next() {
+  async next(includeCleanup = false) {
     if (!this.snapshot) throw new Error('gateway-config-unavailable');
-    const { job, cleanup } = z.strictObject({ job: jobSchema.nullable(), cleanup: cleanupSchema.optional() })
-      .refine((r) => !r.job || !r.cleanup).parse(await this.request('next', { cleanup: 1 }, this.snapshot.revision));
-    this.cleanup = cleanup;
+    const { job, cleanup } = z.strictObject({ job: jobSchema.nullable(), cleanup: cleanupSchema.nullish() })
+      .parse(await this.request('next', includeCleanup ? { cleanup: cleanupProtocol } : {}, this.snapshot.revision));
+    this.cleanup = undefined;
+    if (cleanup) {
+      if (!includeCleanup || job || !this.snapshot.repositories.some((r) => r.name === cleanup.repo && r.route === cleanup.route)) {
+        throw new Error('cleanup-route-mismatch');
+      }
+      this.cleanup = cleanup;
+    }
     if (job) {
       if (!this.snapshot.repositories.some((r) => r.name === job.repo && r.route === job.route)) throw new Error('job-route-mismatch');
       for (const [session, worktree] of [[job.session, job.worktree], [job.knownSession, job.knownWorktree]]) {
@@ -77,26 +87,26 @@ export class RemoteGateway implements Gateway {
     this.offered = job ?? undefined;
     return job;
   }
-  async cleanOffered(work: GitWork, host: Pick<Sessions, 'status'>) {
-    const item = this.cleanup;
-    if (!item || !this.snapshot) return;
-    if (!this.snapshot.repositories.some((r) => r.name === item.repo && r.route === item.route)) throw new Error('cleanup-route-mismatch');
-    let result: 'removed' | 'unowned' | 'retry' = 'unowned';
-    if (this.bindings.matches(item, item.session, item.worktree)) {
-      try {
-        const revision = this.snapshot.revision;
-        result = await work.cleanup(item, async () =>
-          z.strictObject({ current: z.boolean() }).parse(await this.request('report', { kind: 'cleanup-check', id: item.id }, revision)).current
-          && (await host.status(item.session)).status === 'idle');
-      } catch { result = 'retry'; }
-    }
-    await this.request('report', { kind: 'cleanup', id: item.id, result }, this.snapshot.revision);
-  }
   async report(value: Report) {
     if (!this.snapshot || this.offered?.id !== value.id) throw new Error('report-route-mismatch');
     if (value.kind === 'bound') this.bindings.record(this.offered, value.session, value.worktree);
     return z.strictObject({ status: z.enum(['accepted', 'stale']) })
       .parse(await this.request('report', value, this.snapshot.revision)).status;
+  }
+  cleanupOffer() { return this.cleanup; }
+  async claimCleanup(job: Cleanup) {
+    if (!this.snapshot || this.cleanup !== job) throw new Error('cleanup-route-mismatch');
+    if (!this.bindings.matches(job, job.session, job.worktree)) return false;
+    return z.strictObject({ status: z.enum(['accepted', 'stale']) })
+      .parse(await this.request('report', { id: job.id, kind: 'cleanup-claim', protocol: cleanupProtocol, tree: job.tree }, this.snapshot.revision)).status === 'accepted';
+  }
+  async reportCleanup(job: Cleanup, result: CleanupResult) {
+    if (!this.snapshot || this.cleanup !== job) throw new Error('cleanup-route-mismatch');
+    await this.request('report', { id: job.id, kind: 'cleanup-result', protocol: cleanupProtocol, result }, this.snapshot.revision);
+  }
+  ownsCleanup(job: Cleanup) {
+    try { return this.bindings.matches(job, job.session, job.worktree); }
+    catch { return false; }
   }
 }
 export class GatewayError extends Error {
@@ -242,12 +252,16 @@ export class Runner {
     if (this.active) return;
     this.active = true;
     try {
-      const job = await this.gateway.next();
+      const job = await this.gateway.next(!this.state);
       if (this.state && this.state.job.id !== job?.id) {
         if (this.state.mode !== 'result') throw new Error('gateway no longer tracks the current LAN turn');
         this.reset();
       }
-      if (!job) return;
+      if (!job) {
+        const cleanup = this.gateway.cleanupOffer?.();
+        if (cleanup) await this.clean(cleanup);
+        return;
+      }
       if (this.state) {
         const stable = ({ dispatchRecorded, knownSession, knownWorktree, ...original }: Job) => digest(original);
         if (stable(this.state.job) !== stable(job)) throw new Error('gateway changed the current job');
@@ -272,6 +286,30 @@ export class Runner {
         if (await this.gateway.report(state.result) === 'accepted') this.reset();
       }
     } finally { this.active = false; }
+  }
+
+  private async clean(job: Cleanup) {
+    const { gateway, work } = this;
+    if (!gateway.claimCleanup || !gateway.reportCleanup || !work.cleanup) return;
+    if (!gateway.ownsCleanup?.(job)) {
+      await gateway.reportCleanup(job, 'local-binding-unavailable');
+      return;
+    }
+    let deferred: CleanupResult | undefined;
+    const authorize = async () => {
+      try {
+        if ((await this.host.status(job.session)).status !== 'idle') {
+          deferred = 'session-busy';
+          return false;
+        }
+      } catch {
+        deferred = 'session-unavailable';
+        return false;
+      }
+      return await gateway.claimCleanup!(job);
+    };
+    const result = await work.cleanup(job, authorize);
+    if (result || deferred) await gateway.reportCleanup(job, result ?? deferred!);
   }
 
   private async dispatch(state: State) {

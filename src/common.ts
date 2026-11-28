@@ -117,12 +117,19 @@ export const jobSchema = z.strictObject({
 export type Job = z.infer<typeof jobSchema>;
 
 export const cleanupSchema = z.strictObject({
-  id: nonce, creator: nonce, route: z.string().regex(/^[0-9a-f]{64}$/), repo: repoName,
-  issue: positiveId, pull: positiveId, head: sha, rootSha: sha, branch: z.string(),
-  session: sessionId, worktree: directory,
-}).refine((c) => c.branch === branchFor(c.issue) && c.head !== c.rootSha);
+  id: nonce, creator: nonce, route: jobSchema.shape.route, repo: repoName, issue: positiveId, pull: positiveId,
+  rootSha: sha, head: sha, tree: sha, session: sessionId, worktree: directory,
+});
 export type Cleanup = z.infer<typeof cleanupSchema>;
-export const cleanupReport = z.strictObject({ kind: z.literal('cleanup'), id: nonce, result: z.enum(['removed', 'unowned', 'retry']) });
+export const cleanupProtocol = 5;
+export const cleanupResultSchema = z.enum(['local-archived', 'local-binding-unavailable', 'session-busy',
+  'session-unavailable', 'local-provenance-unavailable', 'local-snapshot-unverified',
+  'local-removal-incomplete', 'local-removal-rolled-back']);
+export type CleanupResult = z.infer<typeof cleanupResultSchema>;
+export const cleanupReportSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('cleanup-claim'), protocol: z.literal(cleanupProtocol), id: nonce, tree: sha }),
+  z.strictObject({ kind: z.literal('cleanup-result'), protocol: z.literal(cleanupProtocol), id: nonce, result: cleanupResultSchema }),
+]);
 
 // One short plain question only; no arbitrary Markdown, URLs, mentions or raw logs.
 export const questionText = z.string().trim().min(8).max(500).refine((s) =>

@@ -6,21 +6,25 @@ import type { Intake } from './webhook.ts';
 
 export type Publication = {
   expected: string; changes: Change[]; created: number; branchIntent?: true; writeIntent?: true;
-  commit?: string; pullIntent?: true; pullAttemptAt?: number; linked?: true; attempts: number; due: number;
+  commit?: string; tree?: string; pullIntent?: true; pullAttemptAt?: number; linked?: true; attempts: number; due: number;
 };
 export type Task = {
   key: string; repo: string; repoId: number; installation: number; issue: number; title: string;
   stage: 'queued' | 'running' | 'question' | 'blocked' | 'publishing' | 'published';
   job: Job; reason?: BlockReason; pull: number | null; head: string | null; session: string | null; worktree: string | null;
-  turnCount: number; created: number; updated: number; creator?: string; dispatchRecorded?: true; publication?: Publication;
+  turnCount: number; created: number; updated: number; creator?: string; dispatchRecorded?: true; publication?: Publication; publishedTree?: string;
 };
 type NoticeTarget = { repo: string; repoId: number; installation: number; issue: number; route: string };
 export type Outbox = { id: string; key: string; target?: NoticeTarget; content: string; created: number; attempts: number };
 type StatusTarget = 'issue' | 'project' | 'development';
-type StatusWrite = { key: string; generation: string; attempts: number } & (
+type StatusWrite = { key: string; generation: string; request: string; attempts: number } & (
   { target: 'issue'; status: IssueStatus } | { target: 'project'; status: ProjectStatus } | { target: 'development'; status: 'inReview' }
 );
 type MergeCheck = { key: string; head: string; attempts: number; verified: boolean };
+export type CleanupIntent = {
+  id: string; key: string; pull: number; head: string; merged: number; tree: string | null;
+  claimed: number; done: number; due: number; result: string | null;
+};
 export class StoreVersionError extends Error {}
 
 export class Store {
@@ -44,33 +48,38 @@ export class Store {
       this.atomic(() => {
         const version = this.db.prepare('PRAGMA user_version').get()?.user_version;
         if (version === 4) return;
-        if (version !== 3 && version !== 2 && version !== 1 && (version !== 0 || this.db.prepare('SELECT 1 FROM tasks LIMIT 1').get()
-          || this.db.prepare('SELECT 1 FROM inbox WHERE done=0 LIMIT 1').get()
-          || this.db.prepare('SELECT 1 FROM outbox WHERE done=0 LIMIT 1').get())) {
-          throw new StoreVersionError('gateway database version has unowned or unsupported state');
+        if (version !== 3) {
+          if (version !== 2 && version !== 1 && (version !== 0 || this.db.prepare('SELECT 1 FROM tasks LIMIT 1').get()
+            || this.db.prepare('SELECT 1 FROM inbox WHERE done=0 LIMIT 1').get()
+            || this.db.prepare('SELECT 1 FROM outbox WHERE done=0 LIMIT 1').get())) {
+            throw new StoreVersionError('gateway database version has unowned or unsupported state');
+          }
+          if (version !== 2) this.db.exec(`
+            ALTER TABLE outbox ADD COLUMN target TEXT;
+            CREATE TABLE merge_checks (task_key TEXT PRIMARY KEY, head TEXT NOT NULL, due INTEGER NOT NULL,
+              attempts INTEGER NOT NULL DEFAULT 0, verified INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX merge_checks_due ON merge_checks(done,due);
+          `);
+          this.db.exec(`
+            CREATE TABLE status_writes (task_key TEXT NOT NULL, target TEXT NOT NULL, generation TEXT NOT NULL,
+              status TEXT NOT NULL, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY(task_key,target));
+            CREATE INDEX status_writes_due ON status_writes(target,done,due);
+          `);
+          if (version === 2) this.db.exec(`
+            INSERT INTO status_writes SELECT task_key,'issue',generation,status,due,attempts,done FROM issue_status;
+            INSERT INTO status_writes(task_key,target,generation,status,due)
+              SELECT task_key,'project',generation,status,due FROM issue_status WHERE done=0;
+            DROP TABLE issue_status;
+          `);
         }
-        this.db.exec(`CREATE TABLE cleanups (id TEXT PRIMARY KEY, task_key TEXT NOT NULL, head TEXT NOT NULL,
-          merged INTEGER NOT NULL, due INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0, UNIQUE(task_key,head));
-          CREATE INDEX cleanups_due ON cleanups(done,due);
-          PRAGMA user_version = 4`);
-        if (version === 3) return;
-        if (version !== 2) this.db.exec(`
-          ALTER TABLE outbox ADD COLUMN target TEXT;
-          CREATE TABLE merge_checks (task_key TEXT PRIMARY KEY, head TEXT NOT NULL, due INTEGER NOT NULL,
-            attempts INTEGER NOT NULL DEFAULT 0, verified INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0);
-          CREATE INDEX merge_checks_due ON merge_checks(done,due);
-        `);
         this.db.exec(`
-          CREATE TABLE status_writes (task_key TEXT NOT NULL, target TEXT NOT NULL, generation TEXT NOT NULL,
-            status TEXT NOT NULL, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY(task_key,target));
-          CREATE INDEX status_writes_due ON status_writes(target,done,due);
-        `);
-        if (version === 2) this.db.exec(`
-          INSERT INTO status_writes SELECT task_key,'issue',generation,status,due,attempts,done FROM issue_status;
-          INSERT INTO status_writes(task_key,target,generation,status,due)
-            SELECT task_key,'project',generation,status,due FROM issue_status WHERE done=0;
-          DROP TABLE issue_status;
+          ALTER TABLE status_writes ADD COLUMN request TEXT NOT NULL DEFAULT '';
+          CREATE TABLE cleanup_intents (id TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, pull INTEGER NOT NULL,
+            head TEXT NOT NULL, merged INTEGER NOT NULL, tree TEXT, claimed INTEGER NOT NULL DEFAULT 0,
+            done INTEGER NOT NULL DEFAULT 0, due INTEGER NOT NULL, result TEXT);
+          CREATE INDEX cleanup_due ON cleanup_intents(done,due);
+          PRAGMA user_version = 4;
         `);
       });
     } catch (error) {
@@ -166,15 +175,23 @@ export class Store {
   wantStatus(task: Task, status: IssueStatus, now: number) {
     for (const target of ['issue', 'project'] as const) this.queueStatus(task.key, target, `${task.job.id}:${status}`, status, now);
   }
-  wantDevelopmentLink(task: Task, head: string, now: number) {
-    // A verified publication gets its own retry budget, independent of the two status writes.
-    this.queueStatus(task.key, 'development', head, 'inReview', now);
-  }
   private queueStatus(key: string, target: StatusTarget, generation: string, status: ProjectStatus, now: number) {
     this.db.prepare(`INSERT INTO status_writes(task_key,target,generation,status,due) VALUES (?,?,?,?,?)
       ON CONFLICT(task_key,target) DO UPDATE SET generation=excluded.generation,
-      status=excluded.status,due=excluded.due,attempts=0,done=0
+      status=excluded.status,due=excluded.due,attempts=0,done=0,request=''
       WHERE status_writes.generation<>excluded.generation AND status_writes.status<>'done'`).run(key, target, generation, status, now);
+  }
+  wantDevelopmentLink(task: Task, head: string, now: number) {
+    this.queueStatus(task.key, 'development', head, 'inReview', now);
+  }
+  reapplyProject(key: string, request: string, now: number): ProjectStatus | undefined {
+    // A completed native row from a pre-Projects database has no Project row.
+    // Never infer an open Project status from it once a merge has been recorded.
+    this.db.prepare(`INSERT OR IGNORE INTO status_writes(task_key,target,generation,status,due)
+      SELECT task_key,'project',generation,status,? FROM status_writes
+      WHERE task_key=? AND target='issue' AND NOT EXISTS (SELECT 1 FROM merge_checks WHERE task_key=?)`).run(now, key, key);
+    return this.db.prepare(`UPDATE status_writes SET request=?,due=?,attempts=0,done=0
+      WHERE task_key=? AND target='project' RETURNING status`).get(request, now, key)?.status as ProjectStatus | undefined;
   }
   statusWrite(target: StatusTarget, now: number, routes: string): StatusWrite | undefined {
     const r = this.db.prepare(`SELECT s.* FROM status_writes s JOIN tasks ON tasks.key=s.task_key
@@ -182,17 +199,18 @@ export class Store {
       AND json_extract(tasks.data,'$.job.route') IN (SELECT value FROM json_each(?))
       AND (s.status='done' OR NOT EXISTS (SELECT 1 FROM merge_checks m WHERE m.task_key=s.task_key))
       ORDER BY s.due,s.rowid LIMIT 1`).get(target, now, routes);
-    return r && { key: String(r.task_key), generation: String(r.generation),
+    return r && { key: String(r.task_key), generation: String(r.generation), request: String(r.request),
       attempts: Number(r.attempts), ...(target === 'development' ? { target, status: 'inReview' }
         : target === 'issue' ? { target, status: r.status as IssueStatus } : { target, status: r.status as ProjectStatus }) };
   }
   currentStatus(item: StatusWrite): boolean {
-    return !!this.db.prepare(`SELECT 1 FROM status_writes s WHERE task_key=? AND target=? AND generation=? AND done=0
-      AND (s.status='done' OR NOT EXISTS (SELECT 1 FROM merge_checks m WHERE m.task_key=s.task_key))`).get(item.key, item.target, item.generation);
+    return !!this.db.prepare(`SELECT 1 FROM status_writes s WHERE task_key=? AND target=? AND generation=? AND request=? AND done=0
+      AND (s.status='done' OR NOT EXISTS (SELECT 1 FROM merge_checks m WHERE m.task_key=s.task_key))`)
+      .get(item.key, item.target, item.generation, item.request);
   }
   settleStatus(item: StatusWrite, attempts: number, due: number, done: boolean) {
-    this.db.prepare('UPDATE status_writes SET attempts=?,due=?,done=? WHERE task_key=? AND target=? AND generation=?')
-      .run(attempts, due, Number(done), item.key, item.target, item.generation);
+    this.db.prepare('UPDATE status_writes SET attempts=?,due=?,done=? WHERE task_key=? AND target=? AND generation=? AND request=?')
+      .run(attempts, due, Number(done), item.key, item.target, item.generation, item.request);
   }
 
   wantMerge(task: Task, head: string, now: number, verified = false) {
@@ -229,31 +247,38 @@ export class Store {
     });
   }
 
-  wantCleanup(task: Task, head: string, merged: boolean, now: number) {
-    if (task.creator && task.pull && task.worktree && task.session) {
-      this.db.prepare(`INSERT INTO cleanups(id,task_key,head,merged,due) VALUES (?,?,?,?,?)
-        ON CONFLICT(task_key,head) DO UPDATE SET id=excluded.id,merged=1,due=excluded.due
-        WHERE cleanups.done=0 AND cleanups.merged=0 AND excluded.merged=1`)
-        .run(randomUUID(), task.key, head, Number(merged), now);
-    }
+  wantCleanup(task: Task, pull: number, head: string, merged: boolean, now: number) {
+    return this.db.prepare(`INSERT INTO cleanup_intents(id,key,pull,head,merged,due) VALUES (?,?,?,?,?,?)
+      ON CONFLICT(key) DO UPDATE SET id=excluded.id,pull=excluded.pull,head=excluded.head,merged=excluded.merged,
+      tree=NULL,done=0,due=excluded.due,result=NULL
+      WHERE cleanup_intents.claimed=0 AND (cleanup_intents.head<>excluded.head OR cleanup_intents.pull<>excluded.pull
+        OR cleanup_intents.merged<excluded.merged)`)
+      .run(randomUUID(), task.key, pull, head, Number(merged), now).changes === 1;
   }
-  cleanup(routes: string, now: number) {
-    const r = this.db.prepare(`SELECT c.* FROM cleanups c JOIN tasks t ON t.key=c.task_key
-      WHERE c.done=0 AND c.due<=? AND t.stage NOT IN ('queued','running','publishing')
-      AND json_extract(t.data,'$.job.route') IN (SELECT value FROM json_each(?))
-      ORDER BY c.due,c.rowid LIMIT 1`).get(now, routes);
-    return r && { id: String(r.id), key: String(r.task_key), head: String(r.head), merged: r.merged === 1 };
+  cleanup(id: string): CleanupIntent | undefined {
+    return this.db.prepare('SELECT * FROM cleanup_intents WHERE id=?').get(id) as CleanupIntent | undefined;
   }
-  deferCleanup(id: string, due: number) {
-    this.db.prepare('UPDATE cleanups SET due=? WHERE id=? AND done=0').run(due, id);
+  nextCleanup(now: number, routes: string): CleanupIntent | undefined {
+    return this.db.prepare(`SELECT c.* FROM cleanup_intents c JOIN tasks t ON t.key=c.key
+      WHERE c.done=0 AND c.due<=? AND t.stage IN ('published','blocked') AND json_extract(t.data,'$.publication') IS NULL
+      AND json_extract(t.data,'$.job.route') IN (SELECT value FROM json_each(?)) ORDER BY c.due,c.rowid LIMIT 1`)
+      .get(now, routes) as CleanupIntent | undefined;
   }
-  cancelCleanup(id: string) { this.db.prepare('DELETE FROM cleanups WHERE id=? AND done=0').run(id); }
-  cleanupKey(id: string) {
-    return this.db.prepare('SELECT task_key FROM cleanups WHERE id=?').get(id)?.task_key;
+  cleanupClaimed(key: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM cleanup_intents WHERE key=? AND claimed=1').get(key);
   }
-  pendingCleanup(id: string) {
-    const r = this.db.prepare('SELECT task_key,head,merged FROM cleanups WHERE id=? AND done=0').get(id);
-    return r && { key: String(r.task_key), head: String(r.head), merged: r.merged === 1 };
+  pinCleanupTree(id: string, tree: string) {
+    this.db.prepare('UPDATE cleanup_intents SET tree=? WHERE id=? AND done=0').run(tree, id);
   }
-  finishCleanup(id: string) { this.db.prepare('UPDATE cleanups SET done=1 WHERE id=?').run(id); }
+  claimCleanup(id: string) {
+    return this.db.prepare('UPDATE cleanup_intents SET claimed=1 WHERE id=? AND done=0').run(id).changes === 1;
+  }
+  releaseCleanup(id: string, due: number) {
+    this.db.prepare(`UPDATE cleanup_intents SET id=?,claimed=0,done=0,due=?,result='local-removal-rolled-back'
+      WHERE id=?`).run(randomUUID(), due, id);
+  }
+  settleCleanup(id: string, result: string, due: number, done: boolean) {
+    this.db.prepare('UPDATE cleanup_intents SET result=?,due=?,done=? WHERE id=? AND done=0')
+      .run(result, due, Number(done), id);
+  }
 }

@@ -916,6 +916,83 @@ test('status retries survive restart; an old in-flight read cannot regress revie
   assert.equal(store.db.prepare("SELECT count(*) AS n FROM status_writes WHERE target='issue'").get()?.n, 1);
 });
 
+test('an authorized issue command reapplies only its latest Project intent after exhausted credentials', async (t) => {
+  const db = path.join(temp('project-reapply', t), 'gateway.sqlite');
+  let store = new Store(db);
+  t.after(() => store.close());
+  const gh = new FakeGitHub(), time = clock(), notes: string[] = [];
+  const make = () => new Engine(store, config, gh, time.now, (message) => notes.push(message));
+  let engine = make();
+  const send = (id: number, issue = 7, actor = 'writer', pull = false, text = '@my-devbot sync-project') =>
+    intake(engine, 'issue_comment', comment(id, text, issue, pull, human(actor)), `sync-${id}`);
+  intake(engine, 'issues', tag(), 'before-project-failure');
+  await engine.tick();
+  await engine.tickIssueEffects();
+  const job = (await engine.next())!;
+  const binding = { id: job.id, kind: 'bound' as const, session: 'ses_owned', worktree: '/local/worktree' };
+  assert.equal(engine.report({ id: job.id, kind: 'dispatch' }), 'accepted');
+  assert.equal(engine.report(binding), 'accepted');
+  const original = gh.setProjectStatus.bind(gh);
+  let attempts = 0;
+  gh.setProjectStatus = async () => {
+    attempts++;
+    throw new ProjectStatusError('project-token-unavailable', undefined, new GitHubError(403));
+  };
+  for (let n = 0; n < 8; n++) { await engine.tickIssueEffects(); time.progress(); }
+  assert.equal(engine.report(binding), 'accepted');
+  await engine.tickIssueEffects();
+  assert.equal(attempts, 8);
+  assert.deepEqual(gh.projectStatuses, [[repo.name, 7, 'todo']]);
+  assert.deepEqual(gh.statuses, [[repo.name, 7, 'todo'], [repo.name, 7, 'inProgress']]);
+  assert.match(notes.at(-1)!, /project status orion\/rocket:7 inProgress: project-token-unavailable: GitHub HTTP 403 \(retries exhausted\)/);
+  const before = store.get(key);
+  store.close();
+  store = new Store(db);
+  engine = make();
+  gh.setProjectStatus = original;
+  send(401, 7, 'reader');
+  send(402, 8);
+  send(403, 7, 'writer', true);
+  send(404, 7, 'writer', false, '@my-devbot sync-project Ready');
+  for (let n = 0; n < 4; n++) { await engine.tick(); await engine.tickIssueEffects(); }
+  assert.equal(gh.projectStatuses.length, 1);
+
+  gh.setProjectStatus = async () => 'no-visible-items';
+  send(405);
+  await engine.tick();
+  await engine.tickIssueEffects();
+  assert.match(notes.at(-1)!, /orion\/rocket:7 inProgress: no visible Project items/);
+  gh.setProjectStatus = original;
+  send(406);
+  await engine.tick();
+  await engine.tickIssueEffects();
+  assert.deepEqual(gh.projectStatuses.at(-1), [repo.name, 7, 'inProgress']);
+  assert.deepEqual(store.get(key), before, 'the job, dispatch, session and label path are untouched');
+  assert.equal(gh.statuses.length, 2);
+  assert.equal(gh.commits.size, 0);
+
+  const read = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  gh.setProjectStatus = async (...args) => {
+    read.resolve();
+    await release.promise;
+    return original(...args);
+  };
+  send(407);
+  await engine.tick();
+  const pending = engine.tickIssueEffects();
+  await read.promise;
+  assert.equal(engine.report({ id: job.id, kind: 'ready', expected: job.expected, changes: initialChanges }), 'accepted');
+  await engine.tick();
+  send(408);
+  await engine.tick();
+  release.resolve();
+  await pending;
+  assert.equal(gh.projectStatuses.length, 2, 'the in-flight older status did not write');
+  await engine.tickIssueEffects();
+  assert.deepEqual(gh.projectStatuses.at(-1), [repo.name, 7, 'inReview']);
+  assert.deepEqual(gh.statuses.at(-1), [repo.name, 7, 'inReview']);
+});
+
 test('default and staging issues close only for an authorized, verified merge and never on replay', async (t) => {
   for (const base of ['main', 'staging']) await t.test(base, async (t) => {
     const store = new Store(':memory:');
@@ -1021,6 +1098,10 @@ test('rapid merge during ambiguous creation is reconciled, and transient closure
   assert.deepEqual(gh.statuses, [], 'do not write an open status after finding a merge');
   assert.deepEqual(gh.projectStatuses, [], 'Done must wait for closure to succeed');
   assert.equal(gh.issues.get(7), true);
+  const cleanup = await engine.nextCleanup(scope.instance);
+  assert.equal(cleanup?.head, gh.pullMap.get(100)?.head, 'failed issue closure does not hold local cleanup');
+  assert.equal(await engine.claimCleanup(scope.instance, cleanup!.id, cleanup!.tree), 'accepted');
+  assert.equal(engine.reportCleanup(scope.instance, cleanup!.id, 'local-archived'), 'accepted');
   store.close();
   store = new Store(database);
   engine = make();
@@ -1030,6 +1111,120 @@ test('rapid merge during ambiguous creation is reconciled, and transient closure
   assert.equal(gh.issues.get(7), false);
   assert.equal(gh.writes.filter((w) => w === 'create-pull').length, 1);
   assert.deepEqual(gh.projectStatuses, [[repo.name, 7, 'done']]);
+});
+
+test('a rapid unmerged close after an ambiguous PR create persists worker cleanup without changing issue state', async (t) => {
+  const database = path.join(temp('rapid-close', t), 'gateway.sqlite');
+  let store = new Store(database);
+  t.after(() => store.close());
+  const gh = new FakeGitHub(), time = clock();
+  const make = () => new Engine(store, config, gh, time.now, () => {});
+  let engine = make();
+  gh.ambiguousPull = true;
+  const verify = gh.verifyCommit.bind(gh);
+  gh.verifyCommit = async (...args) => await verify(...args) ? { tree: stageSha } : null;
+  intake(engine, 'issues', tag(), 'fast-close-start');
+  await engine.tick();
+  quickReady(engine, (await engine.next())!);
+  await engine.tick();
+  assert.equal(store.get(key)?.pull, null);
+  const pull = { ...gh.pullMap.get(100)!, open: false };
+  gh.pullMap.set(pull.number, pull);
+  intake(engine, 'pull_request', mergedHook(pull), 'fast-close');
+  await engine.tick();
+  assert.equal(store.get(key)?.pull, 100);
+  store.close();
+  store = new Store(database);
+  engine = make();
+  gh.commitTree = async (): Promise<never> => assert.fail('cleanup should reuse the durable published tree');
+  const offer = (await engine.nextCleanup(scope.instance))!;
+  assert.equal(offer.head, pull.head);
+  assert.equal(await engine.nextCleanup('other-instance'), null);
+  assert.equal(await engine.claimCleanup('other-instance', offer.id, offer.tree), 'stale');
+  assert.equal(engine.reportCleanup(scope.instance, offer.id, 'local-archived'), 'stale', 'a completion must follow authorization');
+  assert.equal(engine.reportCleanup(scope.instance, offer.id, 'session-busy'), 'accepted');
+  assert.equal(await engine.nextCleanup(scope.instance), null);
+  time.progress();
+  assert.equal((await engine.nextCleanup(scope.instance))?.id, offer.id);
+
+  gh.pullMap.set(pull.number, { ...pull, open: true });
+  assert.equal(await engine.claimCleanup(scope.instance, offer.id, offer.tree), 'stale', 'reopened PR cannot authorize deletion');
+  assert.equal(store.cleanup(offer.id)?.claimed, 0);
+  intake(engine, 'issue_comment', comment(501, '@my-devbot revise Keep working.', 100, true), 'revise-after-reopen');
+  await engine.tick();
+  const revision = (await engine.next())!;
+  assert.equal(revision.kind, 'revise');
+  gh.pullMap.set(pull.number, pull);
+  intake(engine, 'pull_request', mergedHook(pull), 'close-during-revision');
+  await engine.tick();
+  time.progress();
+  assert.equal(await engine.nextCleanup(scope.instance), null);
+  assert.equal(await engine.claimCleanup(scope.instance, offer.id, offer.tree), 'stale', 'active revision cannot be cleaned');
+  assert.equal(engine.report({ id: revision.id, kind: 'blocked', reason: 'agent-blocked' }), 'accepted');
+  assert.equal(await engine.claimCleanup(scope.instance, offer.id, offer.tree), 'accepted');
+  gh.pullMap.set(pull.number, { ...pull, open: true });
+  intake(engine, 'issue_comment', comment(502, '@my-devbot revise Do not race cleanup.', 100, true), 'revise-after-claim');
+  await engine.tick();
+  assert.equal(await engine.next(), null, 'no revision is offered after the LAN received deletion authorization');
+  assert.equal(await engine.claimCleanup(scope.instance, offer.id, offer.tree), 'stale');
+  gh.pullMap.set(pull.number, pull);
+  assert.equal(await engine.claimCleanup(scope.instance, offer.id, offer.tree), 'accepted');
+  assert.equal(engine.reportCleanup(scope.instance, offer.id, 'local-archived'), 'accepted');
+  assert.equal(engine.reportCleanup(scope.instance, offer.id, 'local-removal-rolled-back'), 'stale');
+  assert.equal(engine.reportCleanup(scope.instance, offer.id, 'local-archived'), 'stale');
+  intake(engine, 'pull_request', mergedHook(pull), 'close-replay');
+  await engine.tick();
+  assert.equal(await engine.nextCleanup(scope.instance), null);
+  assert.equal(gh.issues.get(7), true);
+  assert.ok(!gh.projectStatuses.some(([, , status]) => status === 'done'));
+  assert.equal(gh.refs.get(pull.branch), pull.head);
+  assert.equal(gh.writes.filter((w) => w === 'create-pull').length, 1);
+});
+
+test('a matching close signal does not authorize cleanup when the saved PR ownership no longer verifies', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gh = new FakeGitHub(), notes: string[] = [];
+  const engine = new Engine(store, config, gh, clock().now, (text) => notes.push(text));
+  intake(engine, 'issues', tag(), 'cleanup-pr-check');
+  await engine.tick();
+  quickReady(engine, (await engine.next())!);
+  await engine.tick();
+  const pull = { ...gh.pullMap.get(100)!, open: false };
+  gh.pullMap.set(pull.number, pull);
+  intake(engine, 'pull_request', mergedHook(pull), 'cleanup-unverified-close');
+  await engine.tick();
+  const offer = (await engine.nextCleanup(scope.instance))!;
+  gh.pullMap.set(pull.number, { ...pull, body: 'no longer marked' }); // ownership changed between offer and claim
+  assert.equal(await engine.claimCleanup(scope.instance, offer.id, rootSha), 'stale', 'tree cannot be substituted');
+  assert.equal(await engine.claimCleanup(scope.instance, offer.id, offer.tree), 'stale');
+  assert.equal(store.cleanup(offer.id)?.done, 1);
+  assert.equal(store.cleanup(offer.id)?.claimed, 0);
+  assert.match(notes.at(-1)!, /closed PR does not match the saved publication/);
+  assert.equal(await engine.nextCleanup(scope.instance), null);
+  assert.equal(gh.issues.get(7), true);
+});
+
+test('ambiguous PR create plus an early unmerged close waits for the exact REST closure', async (t) => {
+  const store = new Store(':memory:'), gh = new FakeGitHub(), time = clock();
+  t.after(() => store.close());
+  gh.ambiguousPull = true;
+  const engine = new Engine(store, config, gh, time.now, () => {});
+  intake(engine, 'issues', tag(), 'early-start');
+  await engine.tick(); quickReady(engine, (await engine.next())!); await engine.tick();
+  assert.equal(store.get(key)?.pull, null);
+  const pr = gh.pullMap.get(100)!;
+  intake(engine, 'pull_request', mergedHook({ ...pr, open: false }), 'early-close');
+  await engine.tick();
+  assert.equal(store.get(key)?.pull, pr.number);
+  assert.equal(await engine.nextCleanup(scope.instance), null);
+  pr.open = false; time.progress();
+  const offer = (await engine.nextCleanup(scope.instance))!;
+  assert.equal(offer.pull, pr.number);
+  assert.equal(await engine.claimCleanup(scope.instance, offer.id, offer.tree), 'accepted');
+  await engine.tickIssueEffects();
+  assert.equal(gh.issues.get(7), true);
+  assert.ok(!gh.projectStatuses.some(([, , status]) => status === 'done'));
 });
 
 test('a merge cancels an in-flight review intent before its mutation and serializes closing', async (t) => {
@@ -1106,6 +1301,12 @@ test('Project retries are independent of native preview and completed closure, s
   time.progress(1);
   await engine.tickIssueEffects();
   assert.deepEqual(gh.projectStatuses, [[repo.name, 7, 'todo'], [repo.name, 7, 'done']]);
+  assert.equal(gh.writes.filter((w) => w === 'close-7').length, 1);
+  intake(engine, 'issue_comment', comment(701, '@my-devbot sync-project', 7), 'sync-completed');
+  await engine.tick();
+  await engine.tickIssueEffects();
+  assert.deepEqual(gh.projectStatuses.at(-1), [repo.name, 7, 'done']);
+  assert.equal(projectAttempts, 4);
   assert.equal(gh.writes.filter((w) => w === 'close-7').length, 1);
 });
 
