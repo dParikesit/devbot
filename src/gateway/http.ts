@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { MAX_REPORT, MAX_WEBHOOK, HttpError, body, json, parseJson, reportSchema, sameSecret } from '../common.ts';
+import { MAX_REPORT, MAX_WEBHOOK, HttpError, body, cleanupReportSchema, json, parseJson, reportSchema, sameSecret } from '../common.ts';
 import type { Engine } from './engine.ts';
 import { takeEvent, verifyWebhook } from './webhook.ts';
 
@@ -36,10 +36,21 @@ export function gatewayServer(engine: Engine, webhookSecret: string) {
         }
         if (req.headers['x-devbot-config'] !== identity.snapshot.revision) throw new HttpError(409, 'stale-config');
         if (path === '/worker/v1/next') {
-          await body(req, 1024);
-          return json(res, 200, { job: await engine.next(identity.snapshot.instance) });
+          const raw = await body(req, 1024);
+          const wantsCleanup = !!raw.length && (parseJson(raw) as { cleanup?: unknown } | null)?.cleanup === true;
+          const job = await engine.next(identity.snapshot.instance);
+          return json(res, 200, { job, ...(!job && wantsCleanup ? { cleanup: await engine.nextCleanup(identity.snapshot.instance) } : {}) });
         }
-        const report = reportSchema.safeParse(parseJson(await body(req, MAX_REPORT)));
+        const value = parseJson(await body(req, MAX_REPORT));
+        const cleanup = cleanupReportSchema.safeParse(value);
+        if (cleanup.success) {
+          const { data } = cleanup;
+          const status = data.kind === 'cleanup-claim'
+            ? await engine.claimCleanup(identity.snapshot.instance, data.id, data.tree)
+            : engine.reportCleanup(identity.snapshot.instance, data.id, data.result);
+          return json(res, 200, { status });
+        }
+        const report = reportSchema.safeParse(value);
         if (!report.success) throw new HttpError(400, 'invalid-report');
         const result = engine.report(identity.snapshot.instance, report.data);
         return json(res, result === 'invalid' ? 409 : 200, { status: result });

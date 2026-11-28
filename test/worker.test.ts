@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -10,14 +10,15 @@ import { test } from 'node:test';
 import { createServiceHost, OPENCHAMBER_HOST_CALLBACK_URL_ENV, SERVICE_HOST_PATH } from '@openchamber/sdk';
 import type { GuestSessionEventRequest } from '@openchamber/sdk';
 import { serviceHostCallSchema } from '@openchamber/sdk/schemas';
-import type { Job, Report } from '../src/common.ts';
+import type { Cleanup, Job, Report } from '../src/common.ts';
 import { Engine } from '../src/gateway/engine.ts';
+import { gatewayServer } from '../src/gateway/http.ts';
 import { Store } from '../src/gateway/store.ts';
 import { takeEvent } from '../src/gateway/webhook.ts';
 import { GitWork, normalizeOrigin, WorkError } from '../src/worker/git.ts';
-import { FileJournal, Runner, readOutcome } from '../src/worker/runner.ts';
+import { FileJournal, RemoteGateway, Runner, SessionBindings, readOutcome } from '../src/worker/runner.ts';
 import type { Gateway } from '../src/worker/runner.ts';
-import { config, FakeGitHub, repo, rootSha, scope, temp } from './fixtures.ts';
+import { config, FakeGitHub, repo, rootSha, scope, temp, workerSecret } from './fixtures.ts';
 
 const makeJob = (sha = rootSha): Job => ({
   id: randomUUID(), route: repo.route, repo: 'orion/rocket', issue: 7, branch: 'devbot/issue-7', base: 'staging', rootSha: sha,
@@ -147,6 +148,119 @@ test('real Git worktree publishes exact allowed changes without a validator and 
   mkdirSync(path.join(worktree, '.github'));
   writeFileSync(path.join(worktree, '.github', 'automation.yml'), 'unsafe');
   await assert.rejects(work.collectChanges(job, worktree), new WorkError('unsafe-changes'));
+
+  const pull = { ...gh.pullMap.get(100)!, open: false };
+  const tree = g(['rev-parse', `${published}^{tree}`]);
+  const cleanup: Cleanup = { id: randomUUID(), route: job.route, repo: job.repo, issue: job.issue,
+    pull: pull.number, rootSha: job.rootSha, head: pull.head, tree, session: 'ses_owned', worktree };
+  const unexpectedAuthorization = async (): Promise<never> => assert.fail('unsafe snapshots must not be authorized');
+  assert.equal(await work.cleanup(cleanup, unexpectedAuthorization), 'local-snapshot-unverified');
+  assert.equal(readFileSync(path.join(worktree, '.github', 'automation.yml'), 'utf8'), 'unsafe');
+  rmSync(path.join(worktree, '.github', 'automation.yml'));
+  rmdirSync(path.join(worktree, '.github'));
+  g(['config', 'core.excludesFile', path.join(root, 'ignore')]);
+  writeFileSync(path.join(root, 'ignore'), 'operator-notes.txt\n');
+  writeFileSync(path.join(worktree, 'operator-notes.txt'), 'private\n');
+  assert.equal(await work.cleanup(cleanup, unexpectedAuthorization), 'local-snapshot-unverified');
+  assert.equal(readFileSync(path.join(worktree, 'operator-notes.txt'), 'utf8'), 'private\n');
+  rmSync(path.join(worktree, 'operator-notes.txt'));
+  git(worktree, ['add', 'result.txt']);
+  assert.equal(await work.cleanup(cleanup, unexpectedAuthorization), 'local-snapshot-unverified');
+  git(worktree, ['reset', 'HEAD', '--', 'result.txt']);
+  g(['update-ref', `refs/heads/${job.branch}`, later, staging]);
+  assert.equal(await work.cleanup(cleanup, unexpectedAuthorization), 'local-snapshot-unverified');
+  assert.equal(g(['rev-parse', `refs/heads/${job.branch}`]), later);
+  // Remove only our synthetic ref edits from the temporary fixture to restore the original reflog.
+  g(['update-ref', `refs/heads/${job.branch}`, staging, later]);
+  g(['reflog', 'delete', `${job.branch}@{0}`]);
+  g(['reflog', 'delete', `${job.branch}@{0}`]);
+  assert.equal(g(['reflog', 'show', '--format=%H%x09%gs', job.branch]), `${staging}\tbranch: Created from ${staging}`);
+
+  let approvals = 0;
+  assert.equal(await work.cleanup(cleanup, async () => ++approvals === 1), 'local-removal-rolled-back');
+  assert.equal(approvals, 2);
+  assert.equal(readFileSync(path.join(worktree, 'result.txt'), 'utf8'), 'verified\n');
+  assert.equal(existsSync(`${worktree}.cleanup-${cleanup.id}`), false);
+
+  gh.pullMap.set(pull.number, pull);
+  gh.commitTree = async (_repo, head) => head === pull.head ? tree : null;
+  const closed = takeEvent('pull_request', {
+    action: 'closed', number: pull.number, repository: { full_name: repo.name, id: repo.id },
+    installation: { id: repo.installation }, pull_request: { number: pull.number, state: 'closed', merged: false,
+      head: { ref: pull.branch, sha: pull.head, repo: { full_name: repo.name, id: repo.id } },
+      base: { ref: pull.base, repo: { full_name: repo.name, id: repo.id } } },
+  }, engine.config, 'fixture-close');
+  assert.ok(closed);
+  store.accept('fixture-close', closed, 0);
+  await engine.tick();
+
+  const server = gatewayServer(engine, 'fixture-webhook-secret');
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const client: typeof fetch = (url, init) => fetch(
+    `http://127.0.0.1:${(server.address() as AddressInfo).port}${new URL(String(url)).pathname}`, init);
+  const bindings = new SessionBindings(data, scope);
+  bindings.record(job, cleanup.session, worktree);
+  const bootstrap = { ...scope, token: workerSecret, selection: { model: 'test/model', agent: 'devbot-builder' } };
+  const gateway = new RemoteGateway(bootstrap, bindings, client);
+  await gateway.refresh();
+  const host = {
+    async start(): Promise<never> { assert.fail('cleanup does not start a session'); },
+    async send(): Promise<never> { assert.fail('cleanup does not send a prompt'); },
+    async status(id: string) { assert.equal(id, cleanup.session); return { status: 'idle' as const }; },
+    async lastReply(): Promise<never> { assert.fail('cleanup does not read replies'); },
+  };
+  const runner = new Runner(new FileJournal(data, scope), gateway, host, work, settings);
+  await runner.tick();
+  const offered = gateway.cleanupOffer();
+  assert.ok(offered);
+  assert.equal(store.cleanup(offered.id)?.result, 'removed');
+  assert.equal(existsSync(worktree), false);
+  assert.equal(g(['for-each-ref', '--format=%(refname)', `refs/heads/${job.branch}`]), '');
+  assert.equal(g(['worktree', 'list', '--porcelain']).includes(worktree), false);
+  assert.equal(g(['rev-parse', 'refs/devbot/fetched/7']), published);
+  assert.equal(g(['status', '--porcelain']), status);
+  assert.equal(readFileSync(path.join(source, 'result.txt'), 'utf8'), 'maintainer edits left untouched\n');
+  assert.equal(gh.issues.get(7), true);
+  assert.equal(gh.refs.get(job.branch), pull.head);
+  assert.equal(bindings.matches(job, cleanup.session, worktree), true);
+  assert.equal(await work.cleanup(offered, async () => true), 'removed');
+
+  await work.prepare(job);
+  writeFileSync(path.join(worktree, 'result.txt'), 'verified\n');
+  const interrupted = { ...cleanup, id: randomUUID() };
+  approvals = 0;
+  assert.equal(await work.cleanup(interrupted, async () => {
+    if (++approvals === 2) {
+      // Simulate an interruption after worktree removal but before local ref removal.
+      g(['worktree', 'remove', '--force', `${worktree}.cleanup-${interrupted.id}`]);
+    }
+    return true;
+  }), 'local-removal-incomplete');
+  assert.equal(g(['rev-parse', job.branch]), staging);
+  assert.equal(await new GitWork(mapping, data).cleanup(interrupted, async () => true), 'removed');
+  assert.equal(g(['for-each-ref', '--format=%(refname)', `refs/heads/${job.branch}`]), '');
+
+  await work.prepare(job);
+  writeFileSync(path.join(worktree, 'result.txt'), 'verified\n');
+  const replaced = { ...cleanup, id: randomUUID() };
+  approvals = 0;
+  assert.equal(await work.cleanup(replaced, async () => {
+    if (++approvals === 2) {
+      g(['worktree', 'remove', '--force', `${worktree}.cleanup-${replaced.id}`]);
+      g(['branch', '-D', job.branch]);
+      g(['branch', job.branch, staging]);
+    }
+    return true;
+  }), 'local-removal-incomplete');
+  assert.equal(await work.cleanup(replaced, unexpectedAuthorization), 'local-snapshot-unverified');
+  assert.equal(g(['rev-parse', job.branch]), staging, 'a replacement ref at the exact original SHA is preserved');
+  g(['branch', '-D', job.branch]);
+
+  g(['branch', job.branch, staging]);
+  assert.equal(await work.cleanup({ ...cleanup, id: randomUUID() }, unexpectedAuthorization), 'local-snapshot-unverified');
+  assert.equal(g(['rev-parse', job.branch]), staging, 'a branch without our owned worktree/checkpoint is preserved');
 });
 
 test('strict outcome parser rejects old nonce, extra text, unbounded findings and links', () => {

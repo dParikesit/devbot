@@ -20,6 +20,7 @@ export type IssueStatus = keyof typeof issueStatuses;
 export type ProjectStatus = IssueStatus | 'done';
 const projectOptions: Record<ProjectStatus, string> = { todo: 'Ready', inProgress: 'In progress', inReview: 'In review', done: 'Done' };
 export type IssueStatusResult = 'applied' | 'superseded' | 'closed' | 'preview-unavailable';
+export type ProjectStatusResult = 'applied' | 'superseded' | 'issue-state-mismatch' | 'no-visible-items';
 type IssueResponse = { number: number; state: string; pull_request?: unknown; status?: {
   id?: number; name?: string; category?: string;
 } | null };
@@ -32,14 +33,15 @@ export interface GitHub {
   isAncestor(repo: Repository, base: string, tip: string): Promise<boolean>;
   createRef(repo: Repository, branch: string, base: string): Promise<void>;
   createCommit(repo: Repository, branch: string, expected: string, message: string, changes: Change[]): Promise<void>;
-  commitMatches(repo: Repository, commit: string, expected: string, message: string, changes: Change[]): Promise<boolean>;
+  verifyCommit(repo: Repository, commit: string, expected: string, message: string, changes: Change[]): Promise<{ tree: string | null } | null>;
+  commitTree(repo: Repository, commit: string): Promise<string | null>;
   pulls(repo: Repository, branch: string): Promise<Pull[]>;
   pull(repo: Repository, number: number): Promise<Pull | null>;
   createPull(repo: Repository, branch: string, base: string, title: string, body: string): Promise<void>;
   comment(repo: Repository, issue: number, marker: string, message: string, since: number): Promise<void>;
   closeIssue(repo: Repository, issue: number): Promise<void>;
   setIssueStatus(repo: Repository, issue: number, status: IssueStatus, current: () => boolean): Promise<IssueStatusResult>;
-  setProjectStatus(repo: Repository, issue: number, status: ProjectStatus, current: () => boolean): Promise<void>;
+  setProjectStatus(repo: Repository, issue: number, status: ProjectStatus, current: () => boolean): Promise<ProjectStatusResult>;
 }
 
 // Never include the remote response, URLs, request headers or model text in errors/logs.
@@ -247,24 +249,31 @@ export class GitHubApp implements GitHub {
     }
   }
 
-  async commitMatches(repo: Repository, commit: string, expected: string, message: string, changes: Change[]): Promise<boolean> {
+  async verifyCommit(repo: Repository, commit: string, expected: string, message: string, changes: Change[]) {
     const r = await this.repo<{
-      sha: string; commit: { message: string }; parents: { sha: string }[];
+      sha: string; commit: { message: string; tree?: { sha?: string } }; parents: { sha: string }[];
       files: { filename: string; status: string; sha: string; previous_filename?: string }[];
     } | null>(repo, `/commits/${commit}?per_page=100`, 'GET', undefined, true);
     if (!r || r.sha !== commit || r.parents.length !== 1 || r.parents[0].sha !== expected || r.commit.message !== message
-      || !Array.isArray(r.files) || r.files.length >= 100) return false;
+      || !Array.isArray(r.files) || r.files.length >= 100) return null;
     const found = new Map<string, string | null>();
     for (const file of r.files) {
       if (file.status === 'renamed') {
-        if (!file.previous_filename || found.has(file.previous_filename)) return false;
+        if (!file.previous_filename || found.has(file.previous_filename)) return null;
         found.set(file.previous_filename, null);
       }
-      if (!['added', 'modified', 'removed', 'renamed', 'copied'].includes(file.status) || found.has(file.filename)) return false;
+      if (!['added', 'modified', 'removed', 'renamed', 'copied'].includes(file.status) || found.has(file.filename)) return null;
       found.set(file.filename, file.status === 'removed' ? null : file.sha);
     }
-    return found.size === changes.length && changes.every(({ path, contents }) =>
-      found.has(path) && found.get(path) === (contents === null ? null : blobSha(contents)));
+    if (found.size !== changes.length || !changes.every(({ path, contents }) =>
+      found.has(path) && found.get(path) === (contents === null ? null : blobSha(contents)))) return null;
+    return { tree: sha.safeParse(r.commit.tree?.sha).data ?? null };
+  }
+
+  async commitTree(repo: Repository, commit: string) {
+    const result = await this.repo<{ sha: string; tree?: { sha?: string } } | null>(
+      repo, `/git/commits/${sha.parse(commit)}`, 'GET', undefined, true);
+    return result?.sha === commit ? sha.parse(result.tree?.sha) : null;
   }
 
   async pulls(repo: Repository, branch: string) {
@@ -329,7 +338,7 @@ export class GitHubApp implements GitHub {
     }
   }
 
-  async setProjectStatus(repo: Repository, issue: number, status: ProjectStatus, current: () => boolean): Promise<void> {
+  async setProjectStatus(repo: Repository, issue: number, status: ProjectStatus, current: () => boolean): Promise<ProjectStatusResult> {
     const [owner, name] = repo.name.split('/');
     let token: string;
     try { token = await this.token(repo, true); }
@@ -344,14 +353,18 @@ export class GitHubApp implements GitHub {
     let after: string | null = null;
     const cursors = new Set<string>();
     let failure: ProjectStatusError | undefined;
+    let visible = false;
     while (current()) {
-      const page: GraphResult<ProjectPage> = await graph(linkedProjectsQuery, { owner, repo: name, issue, after });
+      const page: GraphResult<ProjectPage> = await graph<ProjectPage>(linkedProjectsQuery, { owner, repo: name, issue, after })
+        .catch((error: unknown) => { throw new ProjectStatusError('project-items-unavailable', undefined, error); });
       const problem = graphError(page);
       const result = page.data?.repository?.issue;
       if (!result || page.data?.repository?.databaseId !== repo.id || result.number !== issue || !['OPEN', 'CLOSED'].includes(result.state)) {
         throw new ProjectStatusError('project-items-unavailable', undefined, problem);
       }
-      if (status === 'done' ? result.state !== 'CLOSED' || result.stateReason !== 'COMPLETED' : result.state !== 'OPEN') return;
+      if (status === 'done' ? result.state !== 'CLOSED' || result.stateReason !== 'COMPLETED' : result.state !== 'OPEN') {
+        return 'issue-state-mismatch';
+      }
       const items = result.projectItems;
       if (!Array.isArray(items?.nodes) || typeof items.pageInfo?.hasNextPage !== 'boolean' || problem?.status === 429) {
         throw new ProjectStatusError('project-items-unavailable', undefined, problem);
@@ -359,9 +372,10 @@ export class GitHubApp implements GitHub {
       // A partial GraphQL result or a denied item must not prevent updates to readable siblings or later pages.
       if (problem) failure ??= new ProjectStatusError('project-items-unavailable', undefined, problem);
       for (const item of items.nodes) {
-        if (!current()) return;
+        if (!current()) return 'superseded';
         const project = item?.project;
         if (!item?.id || !project?.id) { failure ??= new ProjectStatusError('project-items-unavailable'); continue; }
+        visible = true;
         const field = project.field;
         if (!field?.id || !Array.isArray(field.options)) {
           failure ??= new ProjectStatusError('status-field-unavailable', project.number);
@@ -389,6 +403,8 @@ export class GitHubApp implements GitHub {
       if (!after || cursors.has(after)) throw new ProjectStatusError('project-items-unavailable');
       cursors.add(after);
     }
-    if (failure && current()) throw failure;
+    if (!current()) return 'superseded';
+    if (failure) throw failure;
+    return visible ? 'applied' : 'no-visible-items';
   }
 }

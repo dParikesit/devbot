@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import type { Change } from '../src/common.ts';
 import { parseGatewayToml } from '../src/gateway/config.ts';
-import type { GitHub, IssueStatus, IssueStatusResult, ProjectStatus, Pull } from '../src/gateway/github.ts';
+import type { GitHub, IssueStatus, IssueStatusResult, ProjectStatus, ProjectStatusResult, Pull } from '../src/gateway/github.ts';
 import type { Repository } from '../src/gateway/config.ts';
 
 export const rootSha = 'a'.repeat(40);
@@ -77,8 +77,11 @@ export class FakeGitHub implements GitHub {
     this.writes.push('commit');
     if (this.ambiguousCommit) { this.ambiguousCommit = false; throw Error('connection lost after commit'); }
   }
-  async commitMatches(_repo: Repository, commit: string, expected: string, message: string, changes: Change[]) {
-    return JSON.stringify(this.commits.get(commit)) === JSON.stringify({ expected, message, changes });
+  async verifyCommit(_repo: Repository, commit: string, expected: string, message: string, changes: Change[]): Promise<{ tree: string | null } | null> {
+    return JSON.stringify(this.commits.get(commit)) === JSON.stringify({ expected, message, changes }) ? { tree: null } : null;
+  }
+  async commitTree(_repo: Repository, commit: string): Promise<string | null> {
+    return this.commits.has(commit) ? stageSha : null;
   }
   async pulls(_repo: Repository, branch: string) { return [...this.pullMap.values()].filter((p) => p.branch === branch).map((p) => ({ ...p })); }
   async pull(_repo: Repository, number: number) {
@@ -111,7 +114,10 @@ export class FakeGitHub implements GitHub {
     this.statuses.push([repo.name, issue, status]);
     return 'applied';
   }
-  async setProjectStatus(repo: Repository, issue: number, status: ProjectStatus, current: () => boolean) {
-    if (current() && this.issues.get(issue) === (status !== 'done')) this.projectStatuses.push([repo.name, issue, status]);
+  async setProjectStatus(repo: Repository, issue: number, status: ProjectStatus, current: () => boolean): Promise<ProjectStatusResult> {
+    if (!current()) return 'superseded';
+    if (this.issues.get(issue) !== (status !== 'done')) return 'issue-state-mismatch';
+    this.projectStatuses.push([repo.name, issue, status]);
+    return 'applied';
   }
 }

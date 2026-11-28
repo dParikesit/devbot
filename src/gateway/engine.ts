@@ -1,10 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { blockedReasons, boundedText, branchFor, issueUrl, prUrl } from '../common.ts';
-import type { BlockReason, Job, Report } from '../common.ts';
+import type { BlockReason, Cleanup, CleanupResult, Job, Report } from '../common.ts';
 import type { GatewayConfig, Repository } from './config.ts';
 import { GitHubError, IssueStatusError, ProjectStatusError } from './github.ts';
 import type { GitHub, Pull } from './github.ts';
-import type { Store, Task } from './store.ts';
+import type { CleanupIntent, Store, Task } from './store.ts';
 import type { Intake } from './webhook.ts';
 
 const maxAttempts = 8;
@@ -138,11 +138,31 @@ export class Engine {
   private async planIntake(event: Intake, authorizeNotice: (issue: number) => void): Promise<(() => void) | undefined> {
     const repo = this.repoFor(event);
     if (!repo) return;
-    if (event.kind === 'merge') {
-      const task = this.store.byPull(repo.name, event.number);
+    if (event.kind === 'merge' || event.kind === 'pull-closed') {
+      const merged = event.kind === 'merge' || event.merged;
+      const task = this.store.byPull(repo.name, event.number)
+        ?? this.store.get(keyFor(repo.name, Number(event.branch.slice('devbot/issue-'.length))));
       if (!task || this.repoFor(task) !== repo || task.job.branch !== event.branch || task.job.base !== event.base
         || !this.boundHead(task, event.head)) return;
-      return () => this.store.wantMerge(task, event.head, this.now());
+      // The PR can close before its number is recorded, including after an ambiguous create.
+      const recoverPublication = task.publication?.commit === event.head
+        && ((!task.pull && task.publication.pullIntent) || (task.pull === event.number && task.stage === 'blocked'));
+      if (!recoverPublication) {
+        if (task.pull !== event.number) return;
+        return () => {
+          if (merged) this.store.wantMerge(task, event.head, this.now());
+          else this.queueCleanup(task, event.number, event.head, false);
+        };
+      }
+      const pull = await this.gh.pull(repo, event.number);
+      if (!pull) throw new Error('pull-unavailable');
+      if (!this.pullBinding(repo, task, pull) || pull.number !== event.number || pull.head !== event.head
+        || pull.open || pull.merged !== merged) return;
+      return () => {
+        // Intake already owns the transaction.
+        task.pull = pull.number;
+        this.recordPublication(repo, task, pull);
+      };
     }
     if (repo.actors && !repo.actors.includes(event.actor)) return;
     if (event.kind === 'start') {
@@ -186,12 +206,29 @@ export class Engine {
 
     const task = event.thread === 'issue' ? this.store.get(keyFor(repo.name, event.number)) : this.store.byPull(repo.name, event.number);
     if (!task || !this.repoFor(task)) return;
+    if (event.mode === 'sync-project') {
+      if (event.thread !== 'issue' || !(await this.gh.permission(repo, event.actor)).write) return;
+      authorizeNotice(task.issue);
+      return () => {
+        const status = this.store.reapplyProject(task.key, event.key, this.now());
+        this.store.notify(task, `project-sync:${event.key}`, status
+          ? 'Devbot queued the latest saved Project status for this issue. Check the Project or gateway logs for the result.'
+          : 'Devbot has no saved Project status to reapply to this issue.', this.now());
+      };
+    }
     if (event.mode === 'answer' && (task.stage !== 'question' || task.job.id !== event.turn)) return;
     if (event.mode === 'revise' && (!['published', 'blocked'].includes(task.stage) || !!task.publication
       || !task.session || !task.worktree || task.turnCount >= 30)) return;
     if (event.mode === 'retry' && (task.stage !== 'blocked' || task.reason !== 'publish-failed' || !task.publication)) return;
     if (!(await this.gh.permission(repo, event.actor)).write) return;
     authorizeNotice(task.issue);
+    const cleanupPreventsRevision = () => {
+      if (!this.store.cleanupClaimed(task.key)) return false;
+      this.store.notify(task, `cleanup-revision:${event.key}`,
+        'Devbot cannot resume this turn because local cleanup was authorized for its closed PR. Check the gateway logs and LAN checkout.', this.now());
+      return true;
+    };
+    if (this.store.cleanupClaimed(task.key)) return () => { cleanupPreventsRevision(); };
     if (event.mode === 'retry') return () => {
       task.stage = 'publishing';
       task.publication!.attempts = 0;
@@ -215,6 +252,7 @@ export class Engine {
     }
     if (!task.session || !task.worktree || task.turnCount >= 30) return;
     return () => {
+      if (cleanupPreventsRevision()) return;
       const clean = task.stage === 'published';
       task.job = {
         ...task.job, id: randomUUID(), kind: event.mode === 'answer' ? 'answer' : 'revise', text: event.text,
@@ -360,15 +398,17 @@ export class Engine {
     const { branch, base, id, pull: existing } = task.job;
     const message = `Devbot issue #${task.issue} (${id})`;
     const awaitingCreate = !existing && p.pullAttemptAt !== undefined && this.now() - p.pullAttemptAt < 20_000;
-    const recoverMerge = async (pull: Pull | null) => {
-      if (!this.mergedPull(repo, task, pull)) return false;
-      if (pull.head === p.commit || (!p.commit && p.writeIntent && pull.head !== p.expected
-        && await this.gh.commitMatches(repo, pull.head, p.expected, message, p.changes))) {
+    const recoverClose = async (pull: Pull | null) => {
+      if (!this.pullBinding(repo, task, pull) || pull.open) return false;
+      const recovered = !p.commit && p.writeIntent && pull.head !== p.expected
+        ? await this.gh.verifyCommit(repo, pull.head, p.expected, message, p.changes) : null;
+      if (pull.head === p.commit || recovered) {
         p.commit = pull.head;
-        this.finishPublication(repo, task, pull, true);
+        if (recovered?.tree) p.tree = recovered.tree;
+        this.store.atomic(() => this.recordPublication(repo, task, pull));
       } else if (pull.head === task.head) {
         this.store.atomic(() => {
-          this.store.wantMerge(task, pull.head, this.now(), true);
+          this.recordPullClose(task, pull);
           this.block(task, 'stale-pull');
         });
       } else throw new StalePull();
@@ -377,17 +417,17 @@ export class Engine {
     const findPull = (candidates: Pull[]) => {
       const candidate = candidates[0];
       if (candidates.length !== 1 || !p.pullIntent || !this.pullBinding(repo, task, candidate)
-        || (!candidate.open && !candidate.merged) || candidate.head !== p.commit) throw new StalePull();
+        || candidate.head !== p.commit) throw new StalePull();
       task.pull = candidate.number;
       this.save(task);
     };
-    // Recover a successful create whose response was lost, even if a reviewer merged immediately and GitHub deleted its branch.
+    // Recover a successful create whose response was lost, even if the PR closed immediately.
     if (!task.pull && p.pullIntent && p.commit) {
       const candidates = await this.gh.pulls(repo, branch);
       if (candidates.length) findPull(candidates);
     }
     const prior = task.pull ? await this.gh.pull(repo, task.pull) : null;
-    if (await recoverMerge(prior)) return;
+    if (await recoverClose(prior)) return;
     if (task.pull && !prior && awaitingCreate) throw new Error('awaiting-pull-visibility');
     if (!await this.gh.ref(repo, base)) throw new MissingBase();
     let head = await this.gh.ref(repo, branch);
@@ -421,8 +461,10 @@ export class Engine {
         head = await this.gh.ref(repo, branch);
         if (!head || head === p.expected) throw new Error('commit-not-yet-visible');
       }
-      if (!p.writeIntent || !await this.gh.commitMatches(repo, head, p.expected, message, p.changes)) throw new StalePull();
+      const verified = p.writeIntent && await this.gh.verifyCommit(repo, head, p.expected, message, p.changes);
+      if (!verified) throw new StalePull();
       p.commit = head;
+      if (verified.tree) p.tree = verified.tree;
       this.save(task);
     }
 
@@ -442,7 +484,7 @@ export class Engine {
       findPull(candidates);
     }
     const confirmed = await this.gh.pull(repo, task.pull!);
-    if (await recoverMerge(confirmed)) return;
+    if (await recoverClose(confirmed)) return;
     if (!confirmed && !existing && !p.linked && p.pullAttemptAt !== undefined
       && this.now() - p.pullAttemptAt < 20_000) throw new Error('awaiting-pull-visibility');
     if (!this.ownedPull(repo, task, confirmed)) throw new StalePull();
@@ -450,21 +492,25 @@ export class Engine {
       if (existing && confirmed.head === p.expected) throw new Error('pull-head-not-yet-visible');
       throw new StalePull();
     }
-    this.finishPublication(repo, task, confirmed, false);
+    this.store.atomic(() => this.recordPublication(repo, task, confirmed));
   }
 
-  private finishPublication(repo: Repository, task: Task, pull: Pull, merged: boolean) {
+  private recordPullClose(task: Task, pull: Pull) {
+    if (pull.merged) this.store.wantMerge(task, pull.head, this.now(), true);
+    this.queueCleanup(task, pull.number, pull.head, pull.merged);
+  }
+  private recordPublication(repo: Repository, task: Task, pull: Pull) {
     const p = task.publication!;
-    this.store.atomic(() => {
-      task.head = pull.head;
-      task.stage = 'published';
-      delete task.publication;
-      this.save(task);
-      if (!p.linked) this.store.notify(task, `${task.job.id}:published`,
-        `${task.job.pull ? 'Devbot updated the existing pull request' : 'Devbot opened a pull request'}: ${prUrl(repo.name, pull.number)}`, p.created);
-      if (merged) this.store.wantMerge(task, pull.head, this.now(), true);
-      else this.store.wantStatus(task, 'inReview', this.now());
-    });
+    task.head = pull.head;
+    if (p.tree) task.publishedTree = p.tree;
+    else delete task.publishedTree;
+    task.stage = 'published';
+    delete task.publication;
+    this.save(task);
+    if (!p.linked) this.store.notify(task, `${task.job.id}:published`,
+      `${task.job.pull ? 'Devbot updated the existing pull request' : 'Devbot opened a pull request'}: ${prUrl(repo.name, pull.number)}`, p.created);
+    if (!pull.open) this.recordPullClose(task, pull);
+    else this.store.wantStatus(task, 'inReview', this.now());
   }
 
   async tickIssueEffects(): Promise<void> {
@@ -493,6 +539,8 @@ export class Engine {
         : await this.gh.setProjectStatus(repo, task.issue, item.status, current);
       if (current() && result !== 'superseded') {
         if (result === 'preview-unavailable') this.note(`issue status ${task.key}: preview unavailable (not applied)`);
+        if (result === 'no-visible-items') this.note(`project status ${task.key} ${item.status}: no visible Project items (no update)`);
+        if (result === 'issue-state-mismatch') this.note(`project status ${task.key} ${item.status}: issue state does not match (no update)`);
         this.store.settleStatus(item, item.attempts, this.now(), true);
       }
     } catch (error) {
@@ -530,8 +578,13 @@ export class Engine {
       }
       if (!this.mergedPull(repo, task, pull)) throw new Error('merge-not-visible');
       const live = this.store.get(task.key);
-      if (!live || live.pull !== task.pull || this.repoFor(live) !== repo || !this.boundHead(live, pull.head)
-        || !this.store.verifyMerge(item)) return;
+      if (!live || live.pull !== task.pull || this.repoFor(live) !== repo || !this.boundHead(live, pull.head)) return;
+      const verified = this.store.atomic(() => {
+        if (!this.store.verifyMerge(item)) return false;
+        this.queueCleanup(live, pull.number, pull.head, true);
+        return true;
+      });
+      if (!verified) return;
       const issue = await this.gh.issue(repo, live.issue);
       if (!issue) throw new Error('issue-unavailable');
       if (issue.open) await this.gh.closeIssue(repo, live.issue);
@@ -546,6 +599,92 @@ export class Engine {
           `Devbot verified the PR merged but has not been able to close this issue. It will retry. ${retryExplanation(error)}`, this.now());
       });
     }
+  }
+
+  private queueCleanup(task: Task, pull: number, head: string, merged: boolean) {
+    if (this.store.wantCleanup(task, pull, head, merged, this.now())) {
+      this.note(`local cleanup ${task.key} PR #${pull}: queued for verification (turn ${task.stage})`);
+    }
+  }
+  private cleanupTarget(item: CleanupIntent, instance: string) {
+    const task = this.store.get(item.key);
+    const repo = task && this.repoFor(task);
+    if (task && repo?.instance === instance) return { task, repo };
+  }
+  private cleanupReady(task: Task, item: CleanupIntent) {
+    return ['published', 'blocked'].includes(task.stage) && !task.publication
+      && task.pull === item.pull && task.head === item.head && !!task.worktree && !!task.session;
+  }
+  private cleanupDeferred(item: CleanupIntent, reason: string, done = false) {
+    this.store.settleCleanup(item.id, reason, this.now() + 60_000, done);
+    if (item.result !== reason) this.note(`local cleanup ${item.key} PR #${item.pull}: ${reason}${done ? ' (stopped)' : ' (will retry)'}`);
+  }
+  async nextCleanup(instance: string): Promise<Cleanup | null> {
+    const routes = this.routesByInstance.get(instance);
+    const item = routes && this.store.nextCleanup(this.now(), routes);
+    if (!item) return null;
+    const target = this.cleanupTarget(item, instance);
+    if (!target) return null;
+    const { task, repo } = target;
+    if (!this.cleanupReady(task, item)) {
+      this.cleanupDeferred(item, 'saved publication no longer matches', true);
+      return null;
+    }
+    try {
+      const tree = item.tree ?? task.publishedTree ?? await this.gh.commitTree(repo, item.head);
+      if (!tree) {
+        this.cleanupDeferred(item, 'published tree unavailable');
+        return null;
+      }
+      this.store.pinCleanupTree(item.id, tree);
+      return { id: item.id, repo: task.repo, issue: task.issue, route: task.job.route, pull: item.pull,
+        rootSha: task.job.rootSha, session: task.session!, worktree: task.worktree!, head: item.head, tree };
+    } catch (error) {
+      this.cleanupDeferred(item, `published tree unavailable: ${apiProblem(error)}`);
+      return null;
+    }
+  }
+  async claimCleanup(instance: string, id: string, tree: string): Promise<'accepted' | 'stale'> {
+    const item = this.store.cleanup(id);
+    const target = item && this.cleanupTarget(item, instance);
+    if (!item || !target || item.done || item.tree !== tree || !this.cleanupReady(target.task, item)) return 'stale';
+    const { repo, task } = target;
+    try {
+      const pull = await this.gh.pull(repo, item.pull);
+      return this.store.atomic(() => {
+        const latest = this.store.cleanup(id);
+        const live = latest && this.cleanupTarget(latest, instance);
+        if (!latest || !live || latest.done || !this.cleanupReady(live.task, latest)) return 'stale';
+        if (!pull || pull.open || (item.merged && !pull.merged)) {
+          this.cleanupDeferred(latest, 'PR closure cannot be confirmed');
+          return 'stale';
+        }
+        if (!this.pullBinding(repo, task, pull) || pull.head !== item.head) {
+          this.cleanupDeferred(latest, 'closed PR does not match the saved publication', true);
+          return 'stale';
+        }
+        if (pull.merged) this.store.wantMerge(live.task, pull.head, this.now(), true);
+        return this.store.claimCleanup(id) ? 'accepted' : 'stale';
+      });
+    } catch (error) {
+      this.cleanupDeferred(item, `PR verification failed: ${apiProblem(error)}`);
+      return 'stale';
+    }
+  }
+  reportCleanup(instance: string, id: string, result: CleanupResult): 'accepted' | 'stale' {
+    return this.store.atomic(() => {
+      const item = this.store.cleanup(id);
+      const target = item && this.cleanupTarget(item, instance);
+      if (!item || !target || item.done || (result === 'removed' && !item.claimed)) return 'stale';
+      if (result === 'removed') this.store.settleCleanup(id, result, this.now(), true);
+      else {
+        const terminal = result === 'local-binding-unavailable' || result === 'local-snapshot-unverified';
+        this.cleanupDeferred(item, result, terminal);
+        if (terminal) this.store.notify(target.task, `cleanup:${id}`,
+          'Devbot stopped local cleanup because the worktree or branch could not be verified as the published snapshot. Inspect the LAN checkout and gateway logs.', this.now());
+      }
+      return 'accepted';
+    });
   }
 
   private async tickOutbox() {

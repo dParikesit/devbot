@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { changesSchema, publishablePath, safeTreePath } from '../common.ts';
-import type { BlockReason, Change, Job } from '../common.ts';
+import { branchFor, changesSchema, publishablePath, safeTreePath } from '../common.ts';
+import type { BlockReason, Change, Cleanup, CleanupResult, Job } from '../common.ts';
 import type { MappedRepo } from '../control.ts';
+import { readPrivate, writePrivate } from './private-files.ts';
 
 const MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 const MAX_TREE_FILES = 4_000;
@@ -71,10 +73,17 @@ const beneath = (parent: string, child: string) => {
 };
 const shellQuote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 const sshCommand = 'ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o IdentitiesOnly=yes -o IdentityAgent=none';
+const statIfPresent = (file: string) => lstat(file).catch((error: NodeJS.ErrnoException) => {
+  if (error.code === 'ENOENT') return null;
+  throw error;
+});
+const objectId = (type: 'blob' | 'tree', bytes: Buffer) =>
+  createHash('sha1').update(`${type} ${bytes.length}\0`).update(bytes).digest();
 
 export interface Work {
   prepare(job: Job): Promise<string>;
   collectChanges(job: Job, worktree: string): Promise<Change[]>;
+  cleanup?(job: Cleanup, authorize: () => Promise<boolean>): Promise<CleanupResult | null>;
 }
 
 export class GitWork implements Work {
@@ -98,7 +107,7 @@ export class GitWork implements Work {
     }, limit, 45_000, data);
   }
 
-  private async context(job: Job) {
+  private async context(job: Pick<Job, 'repo' | 'route' | 'issue' | 'worktree'>) {
     const mapping = Object.hasOwn(this.repositories, job.repo) && this.repositories[job.repo];
     if (!mapping || mapping.route !== job.route) return fail('worktree-unavailable');
     const source = await realpath(mapping.local);
@@ -126,10 +135,11 @@ export class GitWork implements Work {
     const digest = createHash('sha256').update(job.repo).digest('hex').slice(0, 20);
     const worktree = path.join(desiredRoot, `${digest}-issue-${job.issue}`);
     if (job.worktree && job.worktree !== worktree) return fail('worktree-unavailable');
-    return { mapping, source, origin, worktree };
+    return { mapping, source, origin, worktree, local };
   }
 
-  private async assertWorktree(c: Awaited<ReturnType<GitWork['context']>>, job: Job) {
+  private async assertWorktree(c: Pick<Awaited<ReturnType<GitWork['context']>>, 'source' | 'worktree'>,
+    job: Pick<Job, 'branch' | 'rootSha'>) {
     const { source, worktree } = c;
     if (await realpath(worktree) !== worktree) return fail('worktree-unavailable');
     const [common, original, top, branch, head] = await Promise.all([
@@ -288,6 +298,184 @@ export class GitWork implements Work {
     } catch (error) {
       if (error instanceof WorkError) throw error;
       return fail('unsafe-changes');
+    }
+  }
+
+  // Unlike publication, removal must account for ignored files and raw bytes
+  // that Git filters or index flags could hide. Reject unrepresentable entries.
+  private async removalTree(worktree: string) {
+    let files = 0, bytes = 0;
+    const walk = async (dir: string, prefix = ''): Promise<Buffer> => {
+      if (await realpath(dir) !== dir) return fail('unsafe-changes');
+      const names = await readdir(dir, { encoding: 'buffer' });
+      const entries = [];
+      for (const raw of names) {
+        const name = decode(raw);
+        if (!Buffer.from(name).equals(raw)) return fail('unsafe-changes');
+        if (!prefix && name === '.git') continue;
+        const relative = `${prefix}${name}`;
+        if (!safeTreePath(relative) || ++files > MAX_TREE_FILES) return fail('unsafe-changes');
+        const file = path.join(dir, name);
+        const stat = await lstat(file, { bigint: true });
+        if (stat.isDirectory()) {
+          entries.push({ name, order: Buffer.from(`${name}/`), mode: '40000', id: await walk(file, `${relative}/`) });
+          continue;
+        }
+        if (!stat.isFile() || stat.size > BigInt(MAX_SNAPSHOT_BYTES - bytes)) return fail('unsafe-changes');
+        const size = Number(stat.size);
+        bytes += size;
+        // Read at most the measured size; a file that changed during the read is not proof.
+        const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const before = await handle.stat({ bigint: true });
+          if (!before.isFile() || before.size !== stat.size || before.ino !== stat.ino || before.dev !== stat.dev) {
+            return fail('unsafe-changes');
+          }
+          const content = Buffer.alloc(size);
+          let offset = 0;
+          while (offset < content.length) {
+            const { bytesRead } = await handle.read(content, offset, content.length - offset, offset);
+            if (!bytesRead) return fail('unsafe-changes');
+            offset += bytesRead;
+          }
+          const after = await handle.stat({ bigint: true });
+          if (before.ctimeNs !== after.ctimeNs || before.mtimeNs !== after.mtimeNs) return fail('unsafe-changes');
+          entries.push({ name, order: raw, mode: before.mode & 0o100n ? '100755' : '100644', id: objectId('blob', content) });
+        } finally { await handle.close(); }
+      }
+      if (!entries.length && prefix) return fail('unsafe-changes');
+      entries.sort((a, b) => Buffer.compare(a.order, b.order));
+      return objectId('tree', Buffer.concat(entries.flatMap(({ mode, name, id }) => [Buffer.from(`${mode} ${name}\0`), id])));
+    };
+    return (await walk(worktree)).toString('hex');
+  }
+
+  private async assertRemovalSnapshot(source: string, worktree: string, job: Cleanup, branch: string) {
+    if (!(await lstat(path.join(worktree, '.git'))).isFile()) return fail('worktree-unavailable');
+    await this.assertWorktree({ source, worktree }, { branch, rootSha: job.rootSha });
+    const admin = decode(await this.git(worktree, ['rev-parse', '--absolute-git-dir'])).trim();
+    const common = decode(await this.git(source, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
+    if (path.dirname(admin) !== path.join(common, 'worktrees') || await realpath(admin) !== admin) return fail('worktree-unavailable');
+    const normalFiles = new Set(['HEAD', 'ORIG_HEAD', 'commondir', 'gitdir', 'index']);
+    for (const entry of await readdir(admin, { withFileTypes: true })) {
+      if (entry.isFile() && normalFiles.has(entry.name)) continue;
+      if (entry.isDirectory() && (entry.name === 'refs' || entry.name === 'logs')) {
+        const contents = await readdir(path.join(admin, entry.name), { withFileTypes: true });
+        if (contents.every((child) => entry.name === 'logs' && child.name === 'HEAD' && child.isFile())) continue;
+      }
+      return fail('worktree-unavailable');
+    }
+    const flags = fields(await this.git(worktree, ['ls-files', '-v', '-z']));
+    if (flags.some((line) => !line.startsWith('H '))) return fail('worktree-unavailable');
+    const history = decode(await this.git(worktree, ['reflog', 'show', '--format=%H', 'HEAD'])).trim().split('\n');
+    if (history.some((head) => head !== job.rootSha)) return fail('worktree-unavailable');
+    if (await this.removalTree(worktree) !== job.tree) return fail('unsafe-changes');
+  }
+
+  async cleanup(job: Cleanup, authorize: () => Promise<boolean>): Promise<CleanupResult | null> {
+    const branch = branchFor(job.issue);
+    const ref = `refs/heads/${branch}`;
+    const parked = `${job.worktree}.cleanup-${job.id}`;
+    const checkpoint = path.join(this.dataDir, `cleanup-v1-${job.id}.json`);
+    const checkpointValue = (identity: string) => JSON.stringify([job, identity]);
+    let c: Awaited<ReturnType<GitWork['context']>>;
+    let current: string | null;
+    let hasArtifacts: boolean;
+    let started = false;
+    let branchIdentity: string | null;
+    const inspect = async () => {
+      const listing = decode(await this.git(c.source, ['worktree', 'list', '--porcelain', '-z']));
+      const related = listing.trimEnd().split('\0\0').map((entry) => entry.split('\0'))
+        .filter(([name, ...attrs]) => name === `worktree ${c.worktree}` || name === `worktree ${parked}` || attrs.includes(`branch ${ref}`));
+      const original = await statIfPresent(c.worktree);
+      const quarantine = await statIfPresent(parked);
+      if ((original && !original.isDirectory()) || (quarantine && (!started || !quarantine.isDirectory()))
+        || (original && quarantine) || related.length > 1) return fail('worktree-unavailable');
+      const location = original ? c.worktree : quarantine ? parked : null;
+      const [record] = related;
+      if (record && (record[0] !== `worktree ${location ?? parked}` || !record.includes(`branch ${ref}`)
+        || !record.includes(`HEAD ${job.rootSha}`) || record.some((line) => /^locked(?: |$)/.test(line)))) {
+        return fail('worktree-unavailable');
+      }
+      if ((location && !record) || (!location && record && !started)) return fail('worktree-unavailable');
+      return { location, registered: !!record };
+    };
+    const inspectBranch = async () => {
+      const refs = decode(await this.git(c.source, ['for-each-ref', '--format=%(refname) %(objectname) %(symref)', ref]));
+      if (!refs) return null;
+      if (refs !== `${ref} ${job.rootSha} \n` || c.local.some((key) => key.startsWith(`branch.${branch}.`))) {
+        return fail('worktree-unavailable');
+      }
+      const history = decode(await this.git(c.source, ['reflog', 'show', '--format=%H%x09%gs', ref])).trim();
+      if (history !== `${job.rootSha}\tbranch: Created from ${job.rootSha}`) return fail('worktree-unavailable');
+      const log = decode(await this.git(c.source, ['rev-parse', '--path-format=absolute', '--git-path', `logs/${ref}`])).trim();
+      const stat = await lstat(log, { bigint: true });
+      if (!stat.isFile() || await realpath(log) !== log) return fail('worktree-unavailable');
+      return `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
+    };
+    try {
+      c = await this.context(job);
+      const saved = readPrivate(checkpoint, 8192);
+      started = saved !== null;
+      const { location, registered } = await inspect();
+      branchIdentity = await inspectBranch();
+      hasArtifacts = !!(location || registered || branchIdentity);
+      if (hasArtifacts && (!branchIdentity || (!location && !started)
+        || (started && saved !== checkpointValue(branchIdentity)))) return 'local-snapshot-unverified';
+      if (location) await this.assertRemovalSnapshot(c.source, location, job, branch);
+      current = location;
+    } catch {
+      return 'local-snapshot-unverified';
+    }
+    if (!await authorize()) return null;
+    if (!hasArtifacts) {
+      if (started) writePrivate(checkpoint, null);
+      return 'removed';
+    }
+    try {
+      if (!started) {
+        writePrivate(checkpoint, checkpointValue(branchIdentity!));
+        started = true;
+      }
+      if (current === c.worktree) await this.git(c.source, ['worktree', 'move', '--', c.worktree, parked]);
+      const rollback = async () => {
+        if (await statIfPresent(parked) && !await statIfPresent(c.worktree)) {
+          await this.git(c.source, ['worktree', 'move', '--', parked, c.worktree]);
+          writePrivate(checkpoint, null);
+          return true;
+        }
+        return false;
+      };
+      let state;
+      try {
+        state = await inspect();
+        if (state.location === c.worktree || await inspectBranch() !== branchIdentity) return 'local-snapshot-unverified';
+        if (state.location) await this.assertRemovalSnapshot(c.source, parked, job, branch);
+      } catch {
+        await rollback();
+        return 'local-snapshot-unverified';
+      }
+      // The canonical path is out of use. Check the PR and session again before
+      // removing the verified dirty snapshot (the local branch still points at the base).
+      if (!await authorize()) {
+        return await rollback() ? 'local-removal-rolled-back' : null;
+      }
+      try {
+        if (state.location) await this.assertRemovalSnapshot(c.source, parked, job, branch);
+      } catch {
+        if (await rollback()) return 'local-snapshot-unverified';
+        return 'local-removal-incomplete';
+      }
+      if (state.registered) await this.git(c.source, ['worktree', 'remove', '--force', '--', parked]);
+      const remaining = await inspect();
+      if (remaining.registered || remaining.location) return 'local-removal-incomplete';
+      const remainingBranch = await inspectBranch();
+      if (remainingBranch && remainingBranch !== branchIdentity) return 'local-snapshot-unverified';
+      if (remainingBranch) await this.git(c.source, ['update-ref', '-d', ref, job.rootSha]);
+      writePrivate(checkpoint, null);
+      return 'removed';
+    } catch {
+      return 'local-removal-incomplete';
     }
   }
 }

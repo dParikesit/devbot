@@ -74,7 +74,8 @@ test('empty memberships, closed issues, and reopened or not-completed issues on 
     ['done', page([item(1)])], ['done', page([item(1)], null, 'CLOSED', 'NOT_PLANNED')], ['done', page([item(1)], null, 'CLOSED', 'DUPLICATE')],
   ] as const) {
     const f = fixture(() => ({ data }));
-    await f.app.setProjectStatus({ ...repo, projectTokenFile: '/run/secrets/project_personal' }, 7, status, current);
+    assert.equal(await f.app.setProjectStatus({ ...repo, projectTokenFile: '/run/secrets/project_personal' }, 7, status, current),
+      status === 'todo' ? 'no-visible-items' : 'issue-state-mismatch');
     assert.deepEqual(f.writes, []);
     assert.deepEqual(f.tokens, []);
     assert.deepEqual(f.bearers, ['Bearer personal']);

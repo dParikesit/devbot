@@ -7,7 +7,9 @@ export type Intake = {
   key: string; repo: string; repoId: number; installation: number; route: string; number: number;
 } & (
   { kind: 'start'; actor: string; title: string; text: string }
-  | { kind: 'command'; actor: string; thread: 'issue' | 'pull'; mode: 'answer' | 'revise' | 'retry'; text: string; turn: string | null }
+  | { kind: 'command'; actor: string; thread: 'issue' | 'pull'; mode: 'answer' | 'revise' | 'retry' | 'sync-project'; text: string; turn: string | null }
+  | { kind: 'pull-closed'; branch: string; base: string; head: string; merged: boolean }
+  // Older SQLite inboxes can still contain a pending merge delivery.
   | { kind: 'merge'; branch: string; base: string; head: string }
 );
 
@@ -23,9 +25,9 @@ const envelope = z.object({
   installation: z.object({ id: positiveId }),
 });
 const humanSender = z.object({ sender: z.object({ login, type: z.literal('User') }) });
-const mergeEvent = z.object({
+const closeEvent = z.object({
   number: positiveId,
-  pull_request: z.object({ number: positiveId, state: z.literal('closed'), merged: z.literal(true),
+  pull_request: z.object({ number: positiveId, state: z.literal('closed'), merged: z.boolean(),
     head: z.object({ ref: z.string().regex(/^devbot\/issue-[1-9][0-9]{0,15}$/), repo: repoIdentity, sha }),
     base: z.object({ ref: baseBranch, repo: repoIdentity }),
   }),
@@ -42,11 +44,11 @@ const inlineEvent = z.object({ pull_request: thread, comment });
 
 function readCommand(text: string, bot: string) {
   const slug = bot.slice(0, -5);
-  const match = new RegExp(`^@${slug}(?:\\[bot\\])?[ \\t]+(answer|revise|retry)(?:\\s+([\\s\\S]+))?$`, 'i').exec(boundedText(text));
+  const match = new RegExp(`^@${slug}(?:\\[bot\\])?[ \\t]+(answer|revise|retry|sync-project)(?:\\s+([\\s\\S]+))?$`, 'i').exec(boundedText(text));
   if (!match) return null;
-  const mode = match[1].toLowerCase() as 'answer' | 'revise' | 'retry';
+  const mode = match[1].toLowerCase() as 'answer' | 'revise' | 'retry' | 'sync-project';
   const payload = match[2]?.trim() ?? '';
-  if (mode === 'retry') return payload ? null : { mode, text: '', turn: null };
+  if (mode === 'retry' || mode === 'sync-project') return payload ? null : { mode, text: '', turn: null };
   if (mode === 'revise') return payload ? { mode, text: payload, turn: null } : null;
   const answer = /^([0-9a-f-]{36})\s+([\s\S]+)$/.exec(payload);
   return answer?.[2]?.trim() ? { mode, text: answer[2].trim(), turn: answer[1] } : null;
@@ -60,13 +62,14 @@ export function takeEvent(event: string | undefined, payload: unknown, config: G
   if (!repo) return null;
   const binding = { repo: repo.name, repoId: repo.id, installation: repo.installation, route: repo.route };
   if (event === 'pull_request' && action === 'closed') {
-    const merge = mergeEvent.safeParse(payload);
-    if (!merge.success) return null;
-    const { number, pull_request: pr } = merge.data;
+    const closed = closeEvent.safeParse(payload);
+    if (!closed.success) return null;
+    const { number, pull_request: pr } = closed.data;
     if (pr.number !== number || [pr.head, pr.base].some((ref) =>
       ref.repo.id !== repo.id || ref.repo.full_name !== repo.name)) return null;
     // Merge queues and other GitHub automation may be the sender; this is just a signal to verify with GitHub.
-    return { ...binding, key: `delivery:${delivery}`, kind: 'merge', number, branch: pr.head.ref, base: pr.base.ref, head: pr.head.sha };
+    return { ...binding, key: `delivery:${delivery}`, kind: 'pull-closed', number, branch: pr.head.ref,
+      base: pr.base.ref, head: pr.head.sha, merged: pr.merged };
   }
   const sender = humanSender.safeParse(payload);
   if (!sender.success) return null;
@@ -101,5 +104,6 @@ export function takeEvent(event: string | undefined, payload: unknown, config: G
   } else return null;
   if (data.user.login.toLowerCase() !== actor) return null;
   const cmd = readCommand(data.body ?? '', config.botLogin);
+  if (cmd?.mode === 'sync-project' && location !== 'issue') return null;
   return cmd && { ...base, key: `${repo.id}:${event}:${data.id}`, kind: 'command', thread: location, number, ...cmd };
 }

@@ -15,7 +15,7 @@ import { gatewayServer } from '../src/gateway/http.ts';
 import { Store } from '../src/gateway/store.ts';
 import { takeEvent } from '../src/gateway/webhook.ts';
 import { FileJournal, RemoteGateway, Runner, SessionBindings } from '../src/worker/runner.ts';
-import { config, configToml, FakeGitHub, initialChanges, repo, scope, temp, workerSecret } from './fixtures.ts';
+import { config, configToml, FakeGitHub, initialChanges, repo, rootSha, scope, temp, workerSecret } from './fixtures.ts';
 
 const secondToken = randomBytes(32).toString('base64url');
 const two = `${configToml}
@@ -126,7 +126,7 @@ test('TOML rejects weak/duplicate secrets, identity mismatch, unsafe mappings an
 test('v2 migration preserves native status retries and queues only unfinished transitions for Projects', (t) => {
   const database = path.join(temp('v2-status', t), 'gateway.sqlite');
   let store = new Store(database);
-  store.db.exec(`DROP TABLE status_writes;
+  store.db.exec(`DROP TABLE status_writes; DROP TABLE cleanup_intents;
     CREATE TABLE issue_status (task_key TEXT PRIMARY KEY, generation TEXT, status TEXT, due INTEGER, attempts INTEGER, done INTEGER);
     INSERT INTO issue_status VALUES ('a','turn:todo','todo',100,4,0),('b','turn:review','inReview',50,2,1);
     PRAGMA user_version=2;`);
@@ -134,10 +134,31 @@ test('v2 migration preserves native status retries and queues only unfinished tr
   store = new Store(database);
   t.after(() => store.close());
   assert.deepEqual(store.db.prepare('SELECT * FROM status_writes ORDER BY task_key,target').all().map((r) => ({ ...r })), [
-    { task_key: 'a', target: 'issue', generation: 'turn:todo', status: 'todo', due: 100, attempts: 4, done: 0 },
-    { task_key: 'a', target: 'project', generation: 'turn:todo', status: 'todo', due: 100, attempts: 0, done: 0 },
-    { task_key: 'b', target: 'issue', generation: 'turn:review', status: 'inReview', due: 50, attempts: 2, done: 1 },
+    { task_key: 'a', target: 'issue', generation: 'turn:todo', status: 'todo', due: 100, attempts: 4, done: 0, request: '' },
+    { task_key: 'a', target: 'project', generation: 'turn:todo', status: 'todo', due: 100, attempts: 0, done: 0, request: '' },
+    { task_key: 'b', target: 'issue', generation: 'turn:review', status: 'inReview', due: 50, attempts: 2, done: 1, request: '' },
   ]);
+});
+
+test('v3 migration retains exhausted Project intents and pending merge verification', (t) => {
+  const db = path.join(temp('v3-status', t), 'gateway.sqlite');
+  let store = new Store(db);
+  store.db.exec(`DROP TABLE cleanup_intents; ALTER TABLE status_writes DROP COLUMN request;
+    INSERT INTO status_writes VALUES ('a','issue','turn:review','inReview',42,0,1),
+      ('a','project','turn:review','inReview',100,8,1);
+    INSERT INTO merge_checks VALUES ('b','${rootSha}',100,3,1,0);
+    PRAGMA user_version=3`);
+  store.close();
+  store = new Store(db);
+  t.after(() => store.close());
+  assert.equal(store.reapplyProject('a', 'recovery-command', 102), 'inReview');
+  assert.deepEqual(store.db.prepare(`SELECT target,request,due,attempts,done FROM status_writes ORDER BY target`).all()
+    .map((row) => ({ ...row })), [
+    { target: 'issue', request: '', due: 42, attempts: 0, done: 1 },
+    { target: 'project', request: 'recovery-command', due: 102, attempts: 0, done: 0 },
+  ]);
+  assert.deepEqual({ ...store.db.prepare('SELECT * FROM merge_checks').get() },
+    { task_key: 'b', head: rootSha, due: 100, attempts: 3, verified: 1, done: 0 });
 });
 
 const signedSecret = 'synthetic-only-webhook-secret';
@@ -250,12 +271,13 @@ test('reassignment/removal pauses pinned running and queued intake; restoring ro
   const bindings = new SessionBindings(legacyLan, scope);
   bindings.record({ ...first, route: oldRoute }, 'ses_original', '/lan/original');
   // Recreate the pre-upgrade SQLite shape while keeping its task, inbox, outbox and delivery rows.
-  store.db.exec('DROP TABLE status_writes; DROP TABLE merge_checks; ALTER TABLE outbox DROP COLUMN target; PRAGMA user_version=1');
+  store.db.exec(`DROP TABLE status_writes; DROP TABLE merge_checks; DROP TABLE cleanup_intents;
+    ALTER TABLE outbox DROP COLUMN target; PRAGMA user_version=1`);
   const history = ['tasks', 'inbox', 'outbox', 'deliveries'].map((table) =>
     store.db.prepare(`SELECT ${table === 'outbox' ? 'id,task_key,content,created,due,attempts,done' : '*'} FROM ${table} ORDER BY rowid`).all());
   store.close();
   store = new Store(database);
-  assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 3);
+  assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 4);
   assert.deepEqual(['tasks', 'inbox', 'outbox', 'deliveries'].map((table) =>
     store.db.prepare(`SELECT ${table === 'outbox' ? 'id,task_key,content,created,due,attempts,done' : '*'} FROM ${table} ORDER BY rowid`).all()), history);
   for (const changedRuntime of [two.replace('agent = "devbot-builder"\n', ''), two.replace('test/model', 'test/replacement')]) {
