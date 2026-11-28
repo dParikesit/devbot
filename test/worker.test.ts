@@ -16,8 +16,9 @@ import { Engine } from '../src/gateway/engine.ts';
 import { gatewayServer } from '../src/gateway/http.ts';
 import { Store } from '../src/gateway/store.ts';
 import { takeEvent } from '../src/gateway/webhook.ts';
+import { turnProtocolHeader } from '../src/turn-protocol.ts';
 import { GitWork, normalizeOrigin, WorkError } from '../src/worker/git.ts';
-import { FileJournal, RemoteGateway, Runner, SessionBindings, readOutcome } from '../src/worker/runner.ts';
+import { FileJournal, RemoteGateway, Runner, SessionBindings, readOutcome, TurnPaused } from '../src/worker/runner.ts';
 import type { Gateway } from '../src/worker/runner.ts';
 import { config, FakeGitHub, repo, rootSha, scope, temp, workerSecret } from './fixtures.ts';
 
@@ -218,7 +219,9 @@ test('real Git worktree publishes exact allowed changes without a validator and 
       writeFileSync(backlink, `${path.join(worktree, '.g')}`);
       throw new Error('fixture worker loses connection after a torn rollback');
     }
-    return fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${new URL(String(url)).pathname}`, init);
+    const headers = new Headers(init?.headers);
+    headers.delete(turnProtocolHeader);
+    return fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}${new URL(String(url)).pathname}`, { ...init, headers });
   };
   const bindings = new SessionBindings(data, scope);
   bindings.record(job, cleanup.session, worktree);
@@ -618,15 +621,15 @@ test('real 2.8.1 SDK wire keeps explicit selectors, omits only the default agent
     const createRunner = () => new Runner(journal, gateway, host.sessions, work, { ...runtime, turnMinutes: 45 }, () => now);
     await createRunner().tick();
     now += 65_000;
-    await createRunner().tick();
+    if (failure) await assert.rejects(createRunner().tick(), new TurnPaused('uncertain'));
+    else await createRunner().tick();
     assert.deepEqual(wire, [{
       ...runtime, directory: worktree, title: `Devbot ${job.repo} #${job.issue} [${job.id}]`,
       prompt: (wire[0] as { prompt: string }).prompt,
     }]);
-    assert.deepEqual(seen.map((r) => r.kind), failure ? ['dispatch', 'blocked'] : ['dispatch', 'bound', 'blocked']);
-    assert.deepEqual(seen.at(-1), {
-      id: job.id, kind: 'blocked', reason: failure ? 'host-start-uncertain' : 'turn-uncertain',
-    });
+    assert.deepEqual(seen.map((r) => r.kind), failure ? ['dispatch'] : ['dispatch', 'bound', 'blocked']);
+    if (failure) assert.equal(journal.read()?.mode, 'dispatching');
+    else assert.deepEqual(seen.at(-1), { id: job.id, kind: 'blocked', reason: 'turn-uncertain' });
   });
 });
 
@@ -673,9 +676,10 @@ test('restart after ambiguous SDK start never creates a second session; unrelate
   runner.observe(event);
   runner = new Runner(new FileJournal(dir, scope), gateway, host, work, settings, () => at);
   at += 65_000;
-  await runner.tick();
+  await assert.rejects(runner.tick(), new TurnPaused('uncertain'));
   assert.equal(starts, 1);
-  assert.deepEqual(reports, [{ kind: 'blocked', id: job.id, reason: 'host-start-uncertain' }]);
+  assert.deepEqual(reports, []);
+  assert.equal(new FileJournal(dir, scope).read()?.mode, 'dispatching');
 });
 
 test('a correlated callback is durably recorded, but a permission wait never captures changes or answers', async (t) => {
@@ -689,11 +693,12 @@ test('a correlated callback is durably recorded, but a permission wait never cap
     async report(value) { reports.push(value); return 'accepted'; },
   };
   let title: string | undefined;
+  let status: 'waiting' | 'idle' = 'waiting';
   const host = {
     async start(input: { title?: string }): Promise<never> { title = input.title; throw Error('connection lost'); },
     async send(): Promise<never> { throw Error('must not send'); },
-    async status() { return { status: 'waiting' as const }; },
-    async lastReply() { return { reply: resultLine(job, 'ready') }; },
+    async status() { return { status }; },
+    async lastReply() { return { reply: resultLine(job, 'blocked') }; },
   };
   const work = { async prepare() { return '/local/worktree'; }, async collectChanges(): Promise<never> { throw Error('must not collect changes'); } };
   let runner = new Runner(journal, gateway, host, work, settings, () => at);
@@ -709,8 +714,10 @@ test('a correlated callback is durably recorded, but a permission wait never cap
       resources: ['untrusted command'], message: 'never persist raw text' } });
   assert.doesNotMatch(readFileSync(path.join(dir, 'active-turn.json'), 'utf8'), /untrusted command|never persist raw text/);
   runner = new Runner(journal, gateway, host, work, settings, () => at);
-  await runner.tick();
-  assert.deepEqual(reports.map((r) => r.kind), ['dispatch', 'bound', 'blocked']);
+  await assert.rejects(runner.tick(), new TurnPaused('local-input'));
+  assert.deepEqual(reports.map((r) => r.kind), ['dispatch', 'bound']);
   assert.equal(reports[1].kind === 'bound' && reports[1].session, 'ses_real');
-  assert.equal(reports[2].kind === 'blocked' && reports[2].reason, 'needs-local-input');
+  status = 'idle';
+  await runner.tick();
+  assert.equal(reports[2].kind === 'blocked' && reports[2].reason, 'agent-blocked');
 });

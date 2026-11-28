@@ -28,6 +28,10 @@ export function writePrivate(file: string, value: string | null): void {
       try { unlinkSync(tmp); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     }
   }
-  const fd = openSync(path.dirname(file), 'r');
+  syncPrivateDirectory(path.dirname(file));
+}
+
+export function syncPrivateDirectory(directory: string, flags = 0) {
+  const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | flags);
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }

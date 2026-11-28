@@ -3,38 +3,56 @@ import path from 'node:path';
 import { ServiceHostError } from '@openchamber/sdk';
 import type { GuestSessionEventRequest, ServiceHost } from '@openchamber/sdk';
 import { z } from 'zod';
-import { agentBlockCauses, cleanupProtocol, cleanupSchema, directory, jobSchema, questionText, reportSchema, sessionId, issueUrl } from '../common.ts';
+import { agentBlockCauses, cleanupProtocol, cleanupSchema, directory, jobSchema, questionText, sessionId, issueUrl } from '../common.ts';
 import type { BlockReason, Cleanup, CleanupResult, Job, Report } from '../common.ts';
 import { digest, revision, sameSelection, workerSnapshot } from '../control.ts';
 import type { WorkerSnapshot } from '../control.ts';
+import { turnNext, turnOffersSchema, turnPollSchema, turnProtocol, turnProtocolHeader, turnReport, turnReportStatus } from '../turn-protocol.ts';
+import type { WorkerApprovals } from './approvals.ts';
 import { sameScope, scopeOf, scopeSchema } from './config.ts';
 import type { Bootstrap, Scope } from './config.ts';
+import { newTurn } from './journal.ts';
+import type { Journal, State } from './journal.ts';
 import { readPrivate, writePrivate } from './private-files.ts';
 import { WorkError } from './git.ts';
 import type { Work } from './git.ts';
 
-export interface Gateway {
-  next(includeCleanup?: boolean): Promise<Job | null>;
-  report(value: Report): Promise<'accepted' | 'stale'>;
+export { FileJournal } from './journal.ts';
+export type { Journal } from './journal.ts';
+
+export interface CleanupGateway {
   cleanupOffer?(): Cleanup | undefined;
   ownsCleanup?(job: Cleanup): boolean;
   claimCleanup?(job: Cleanup): Promise<boolean>;
   reportCleanup?(job: Cleanup, result: CleanupResult): Promise<void>;
 }
+export interface Gateway extends CleanupGateway {
+  next(includeCleanup?: boolean): Promise<Job | null>;
+  report(value: Report): Promise<'accepted' | 'paused' | 'stale'>;
+}
+type TurnReporter = Pick<Gateway, 'report'>;
 
 export class RemoteGateway implements Gateway {
   private snapshot?: WorkerSnapshot;
   private offered?: Job;
   private cleanup?: Cleanup;
+  private negotiated = false;
   constructor(private readonly bootstrap: Bootstrap, private readonly bindings: SessionBindings, private readonly fetcher = fetch) {}
-  private async request(route: string, body: unknown, revision?: string): Promise<unknown> {
+  get concurrent() { return this.negotiated; }
+  private async request(route: string, body: unknown, revision?: string, mode?: 'discover' | 'turns'): Promise<unknown> {
     const res = await this.fetcher(`${this.bootstrap.gateway}/worker/v1/${route}`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(12_000),
       headers: { authorization: `Bearer ${this.bootstrap.token}`, 'x-devbot-instance': this.bootstrap.instance,
-        'content-type': 'application/json', ...(revision ? { 'x-devbot-config': revision } : {}) },
+        'content-type': 'application/json', ...(revision ? { 'x-devbot-config': revision } : {}),
+        ...(mode ? { [turnProtocolHeader]: turnProtocol } : {}) },
       body: JSON.stringify(body),
     });
     if (!res.ok) throw new GatewayError(res.status);
+    const echoed = res.headers.get(turnProtocolHeader);
+    if ((mode === 'turns' && echoed !== turnProtocol) || (mode === 'discover' && echoed !== null && echoed !== turnProtocol)) {
+      throw new TurnPaused('protocol');
+    }
+    if (mode === 'discover') this.negotiated = echoed === turnProtocol;
     if (!res.body) throw new Error('gateway-response-unavailable');
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = [];
@@ -51,7 +69,7 @@ export class RemoteGateway implements Gateway {
     return JSON.parse(Buffer.concat(chunks).toString());
   }
   async preview() {
-    const snapshot = workerSnapshot.parse(await this.request('config', {}));
+    const snapshot = workerSnapshot.parse(await this.request('config', {}, undefined, 'discover'));
     if (snapshot.instance !== this.bootstrap.instance || digest({ ...snapshot, revision: '' }) !== snapshot.revision) {
       throw new Error('gateway-config-mismatch');
     }
@@ -67,23 +85,16 @@ export class RemoteGateway implements Gateway {
     return snapshot;
   }
   async next(includeCleanup = false) {
-    if (!this.snapshot) throw new Error('gateway-config-unavailable');
+    if (!this.snapshot || this.concurrent) throw new Error('legacy-gateway-config-unavailable');
     const { job, cleanup } = z.strictObject({ job: jobSchema.nullable(), cleanup: cleanupSchema.nullish() })
       .parse(await this.request('next', includeCleanup ? { cleanup: cleanupProtocol } : {}, this.snapshot.revision));
     this.cleanup = undefined;
     if (cleanup) {
-      if (!includeCleanup || job || !this.snapshot.repositories.some((r) => r.name === cleanup.repo && r.route === cleanup.route)) {
-        throw new Error('cleanup-route-mismatch');
-      }
+      if (!includeCleanup || job) throw new Error('cleanup-route-mismatch');
+      this.checkRoute(cleanup);
       this.cleanup = cleanup;
     }
-    if (job) {
-      if (!this.snapshot.repositories.some((r) => r.name === job.repo && r.route === job.route)) throw new Error('job-route-mismatch');
-      for (const [session, worktree] of [[job.session, job.worktree], [job.knownSession, job.knownWorktree]]) {
-        if (session && !this.bindings.matches(job, session, worktree!)) throw new Error('local-session-binding-unavailable');
-      }
-      if (job.kind === 'start' && !job.dispatchRecorded && this.bindings.has(job)) throw new Error('existing-local-session');
-    }
+    if (job) this.checkOffer(job);
     this.offered = job ?? undefined;
     return job;
   }
@@ -92,6 +103,54 @@ export class RemoteGateway implements Gateway {
     if (value.kind === 'bound') this.bindings.record(this.offered, value.session, value.worktree);
     return z.strictObject({ status: z.enum(['accepted', 'stale']) })
       .parse(await this.request('report', value, this.snapshot.revision)).status;
+  }
+  private checkRoute(job: Pick<Job, 'repo' | 'route'>) {
+    if (!this.snapshot?.repositories.some((r) => r.name === job.repo && r.route === job.route)) throw new TurnPaused('route');
+  }
+  private checkOffer(job: Job) {
+    this.checkRoute(job);
+    for (const [session, worktree] of [[job.session, job.worktree], [job.knownSession, job.knownWorktree]]) {
+      if (session && !this.bindings.matches(job, session, worktree!)) throw new Error('local-session-binding-unavailable');
+    }
+    if (job.kind === 'start' && !job.dispatchRecorded && this.bindings.has(job)) throw new Error('existing-local-session');
+  }
+  async poll(owned: string[]) {
+    if (!this.snapshot || !this.concurrent) throw new TurnPaused('protocol');
+    const request = turnPollSchema.parse({ owned, cleanup: cleanupProtocol });
+    const offers = turnOffersSchema.parse(await this.request(turnNext, request, this.snapshot.revision, 'turns'));
+    const received = new Set(offers.turns.map((turn) => turn.id));
+    if (offers.turns.length !== owned.length || !owned.every((id) => received.has(id)) || (offers.job && received.has(offers.job.id))) {
+      throw new Error('gateway returned a mismatched turn inventory');
+    }
+    return offers;
+  }
+  acceptOffer(job: Job) { this.checkOffer(job); }
+  forTurn(job: Job, dispatchRecorded: boolean): TurnReporter {
+    this.checkOffer({ ...job, dispatchRecorded });
+    return {
+      report: async (value) => {
+        if (value.id !== job.id) throw new Error('report-turn-mismatch');
+        if (value.kind === 'bound') this.bindings.record(job, value.session, value.worktree);
+        return await this.turnReceipt(value);
+      },
+    };
+  }
+  forCleanup(job: Cleanup): CleanupGateway {
+    this.checkRoute(job);
+    return {
+      ownsCleanup: () => this.ownsCleanup(job),
+      claimCleanup: async () => (await this.turnReceipt({
+        id: job.id, kind: 'cleanup-claim', protocol: cleanupProtocol, tree: job.tree,
+      })) === 'accepted',
+      reportCleanup: async (_, result) => {
+        const status = await this.turnReceipt({ id: job.id, kind: 'cleanup-result', protocol: cleanupProtocol, result });
+        if (status !== 'accepted') throw new TurnPaused('reservation');
+      },
+    };
+  }
+  private async turnReceipt(value: unknown) {
+    if (!this.snapshot || !this.concurrent) throw new TurnPaused('protocol');
+    return turnReportStatus.parse(await this.request(turnReport, value, this.snapshot.revision, 'turns')).status;
   }
   cleanupOffer() { return this.cleanup; }
   async claimCleanup(job: Cleanup) {
@@ -114,6 +173,9 @@ export class GatewayError extends Error {
 }
 export class RuntimeAcceptanceRequired extends Error {
   constructor() { super('runtime-approval-required'); }
+}
+export class TurnPaused extends Error {
+  constructor(readonly reason: 'protocol' | 'route' | 'reservation' | 'local-input' | 'uncertain') { super(`turn-${reason}`); }
 }
 
 const bindingSchema = z.strictObject({ scope: scopeSchema, route: revision, session: sessionId, worktree: directory });
@@ -141,38 +203,6 @@ export class SessionBindings {
     } else writePrivate(this.file(job), JSON.stringify(bindingSchema.parse({
       scope: scopeOf(this.scope), route: job.route, session, worktree,
     })));
-  }
-}
-
-const stateSchema = z.strictObject({
-  job: jobSchema, mode: z.enum(['new', 'claiming', 'dispatching', 'active', 'result']),
-  session: sessionId.nullable(), worktree: directory.nullable(),
-  dispatched: z.number().int(), lastEvent: z.string().max(256).optional(),
-  signal: z.enum(['failed', 'permission', 'deleted']).optional(),
-  bound: z.boolean(), result: reportSchema.optional(),
-}).refine((s) => (s.mode === 'result') === !!s.result && (!s.result || s.result.id === s.job.id));
-type State = z.infer<typeof stateSchema>;
-const envelope = z.strictObject({ version: z.literal(1), scope: scopeSchema, state: stateSchema });
-export interface Journal {
-  read(): State | null;
-  write(state: State | null): void;
-}
-export class FileJournal implements Journal {
-  private readonly file: string;
-  constructor(root: string, private readonly scope: Scope) { this.file = path.join(root, 'active-turn.json'); }
-  read(): State | null {
-    try {
-      const saved = readPrivate(this.file, 3_000_000);
-      if (saved === null) return null;
-      const journal = envelope.parse(JSON.parse(saved));
-      if (!sameScope(this.scope, journal.scope)) throw new Error();
-      return journal.state;
-    } catch {
-      throw new Error('worker journal is unreadable');
-    }
-  }
-  write(state: State | null): void {
-    writePrivate(this.file, state ? JSON.stringify({ version: 1, scope: scopeOf(this.scope), state }) : null);
   }
 }
 
@@ -206,19 +236,76 @@ ${context} (JSON-encoded task data):
 ${JSON.stringify(job.text)}`;
 }
 
-type Sessions = Pick<ServiceHost['sessions'], 'start' | 'send' | 'status' | 'lastReply'>;
+export type Sessions = Pick<ServiceHost['sessions'], 'start' | 'send' | 'status' | 'lastReply'>;
 const idleGrace = 30_000;
 const uncertainStartGrace = 60_000;
+
+function observeState(state: State, { event, content }: GuestSessionEventRequest): State | undefined {
+  if ((state.mode !== 'dispatching' && state.mode !== 'active' && state.mode !== 'result') || event.session.parentId
+    || event.at < state.dispatched - 2_000 || event.id.length > 256 || state.lastEvent === event.id
+    || (event.project.directory !== null && event.project.directory !== state.worktree)) return;
+  const observed = { ...state };
+  if (!state.session && state.job.kind === 'start' && state.mode === 'dispatching' && event.type === 'session-created'
+    && event.project.directory === state.worktree && content?.type === 'session-created'
+    && content.sessionTitle === titleFor(state.job) && sessionId.safeParse(event.session.id).success) {
+    observed.session = event.session.id;
+  } else if (event.session.id !== state.session) return;
+  if (event.type === 'permission-asked' && !state.signal) observed.signal = 'permission';
+  else if (event.type === 'turn-failed' && state.signal !== 'deleted') observed.signal = 'failed';
+  else if (event.type === 'session-deleted' || event.type === 'session-archived') observed.signal = 'deleted';
+  observed.lastEvent = event.id;
+  return observed;
+}
+
+function observeWithApproval(state: State, event: GuestSessionEventRequest, approvals?: WorkerApprovals) {
+  const observed = observeState(state, event);
+  if (!approvals || !state.approval) return observed;
+  // The event may add a reference or close its window. Don't expose that
+  // change to a running poll until the journal has accepted it.
+  const candidate = { ...(observed ?? state), approval: { ...state.approval, seen: [...state.approval.seen] } };
+  return approvals.observe(candidate, event) ? candidate : observed;
+}
+
+export function observeTurn(journal: Journal, event: GuestSessionEventRequest, approvals?: WorkerApprovals) {
+  const state = journal.read();
+  const observed = state && observeWithApproval(state, event, approvals);
+  if (observed) journal.write(observed);
+}
+
+export async function clean(job: Cleanup, gateway: CleanupGateway, host: Sessions, work: Work) {
+  if (!gateway.claimCleanup || !gateway.reportCleanup || !work.cleanup) return;
+  if (!gateway.ownsCleanup?.(job)) {
+    await gateway.reportCleanup(job, 'local-binding-unavailable');
+    return;
+  }
+  let deferred: CleanupResult | undefined;
+  const authorize = async () => {
+    try {
+      if ((await host.status(job.session)).status !== 'idle') {
+        deferred = 'session-busy';
+        return false;
+      }
+    } catch {
+      deferred = 'session-unavailable';
+      return false;
+    }
+    return await gateway.claimCleanup!(job);
+  };
+  const result = await work.cleanup(job, authorize);
+  if (result || deferred) await gateway.reportCleanup(job, result ?? deferred!);
+}
+
 export class Runner {
   private state: State | null;
-  private active = false;
+  private ticking = false;
   constructor(
     private readonly journal: Journal,
-    private readonly gateway: Gateway,
+    private readonly gateway: TurnReporter & Partial<Gateway>,
     private readonly host: Sessions,
     private readonly work: Work,
     private readonly config: Pick<WorkerSnapshot, 'model' | 'agent' | 'turnMinutes'>,
     private readonly now = Date.now,
+    private readonly approvals?: WorkerApprovals,
   ) { this.state = journal.read(); }
 
   private save() { this.journal.write(this.state); }
@@ -228,117 +315,137 @@ export class Runner {
     this.save();
   }
   private block(state: State, reason: BlockReason) { this.result(state, { id: state.job.id, kind: 'blocked', reason }); }
-  private reset() { this.state = null; this.save(); }
+  private reset() { this.journal.write(null); this.state = null; }
   private invalidated(state: State) { return state.signal === 'failed' || state.signal === 'deleted'; }
 
   // Acknowledge only after sync persistence of a relevant observation. These hints are never success proof.
-  observe({ event, content }: GuestSessionEventRequest) {
+  observe(event: GuestSessionEventRequest) {
     const state = this.state;
-    if (!state || (state.mode !== 'dispatching' && state.mode !== 'active') || event.session.parentId
-      || event.at < state.dispatched - 2_000 || event.id.length > 256 || state.lastEvent === event.id) return;
-    if (!state.session && state.job.kind === 'start' && event.type === 'session-created'
-      && event.project.directory === state.worktree && content?.type === 'session-created'
-      && content.sessionTitle === titleFor(state.job) && sessionId.safeParse(event.session.id).success) {
-      state.session = event.session.id;
-    } else if (event.session.id !== state.session) return;
-    if (event.type === 'permission-asked') state.signal = 'permission';
-    else if (event.type === 'turn-failed') state.signal = 'failed';
-    else if (event.type === 'session-deleted' || event.type === 'session-archived') state.signal = 'deleted';
-    state.lastEvent = event.id;
-    this.save();
+    if (!state) return;
+    const observed = observeWithApproval(state, event, this.approvals);
+    if (observed) {
+      this.journal.write(observed);
+      if (state.approval && observed.approval && observed.approval !== state.approval) {
+        // Preserve the object held by an in-flight approval poll or receipt.
+        Object.assign(state.approval, observed.approval);
+        observed.approval = state.approval;
+      }
+      Object.assign(state, observed);
+    }
   }
 
   async tick() {
-    if (this.active) return;
-    this.active = true;
+    if (this.ticking || !this.gateway.next) return;
+    this.ticking = true;
     try {
       const job = await this.gateway.next(!this.state);
       if (this.state && this.state.job.id !== job?.id) {
-        if (this.state.mode !== 'result') throw new Error('gateway no longer tracks the current LAN turn');
+        // Legacy has no terminal receipt lookup. A changed offer can recover
+        // a lost ACK, but cannot override a definite rejection.
+        if (this.state.mode !== 'result' || !this.state.terminalAttempted || this.state.terminalRejected) {
+          throw new TurnPaused('reservation');
+        }
         this.reset();
       }
       if (!job) {
         const cleanup = this.gateway.cleanupOffer?.();
-        if (cleanup) await this.clean(cleanup);
+        if (cleanup) await clean(cleanup, this.gateway, this.host, this.work);
         return;
       }
       if (this.state) {
         const stable = ({ dispatchRecorded, knownSession, knownWorktree, ...original }: Job) => digest(original);
         if (stable(this.state.job) !== stable(job)) throw new Error('gateway changed the current job');
+        if (job.knownSession && (this.state.session !== job.knownSession || this.state.worktree !== job.knownWorktree)) {
+          throw new TurnPaused('reservation');
+        }
       }
       if (!this.state) {
-        this.state = {
-          job, mode: job.dispatchRecorded ? 'dispatching' : 'new',
-          session: job.knownSession ?? job.session, worktree: job.knownWorktree ?? job.worktree,
-          dispatched: job.dispatchRecorded ? this.now() : 0, bound: false,
-        };
+        this.state = newTurn(job, this.now());
+        if (job.dispatchRecorded && !this.state.session) this.state.legacyOrphan = true;
         this.save();
       }
-      const state = this.state;
-      if (state.mode === 'new' && !job.dispatchRecorded) await this.dispatch(state);
-      else if (state.mode === 'new' || state.mode === 'claiming' || (state.mode !== 'result' && job.dispatchRecorded !== true)) {
-        // An interrupted claim never authorizes an SDK call or a lookup on a saved session.
-        // The gateway check also handles older journals written as "dispatching" before the claim.
-        this.block(state, 'dispatch-unconfirmed');
-      }
-      if (state.mode === 'active' || state.mode === 'dispatching') await this.reconcile(state);
-      if (state.mode === 'result' && state.result) {
-        if (await this.gateway.report(state.result) === 'accepted') this.reset();
-      }
-    } finally { this.active = false; }
+      await this.advance(!!job.dispatchRecorded, true);
+    } finally { this.ticking = false; }
   }
 
-  private async clean(job: Cleanup) {
-    const { gateway, work } = this;
-    if (!gateway.claimCleanup || !gateway.reportCleanup || !work.cleanup) return;
-    if (!gateway.ownsCleanup?.(job)) {
-      await gateway.reportCleanup(job, 'local-binding-unavailable');
-      return;
+  async advance(dispatchRecorded: boolean, legacy = false) {
+    const state = this.state;
+    if (!state) throw new Error('turn journal is missing');
+    const retryResult = state.mode === 'result';
+    if (state.mode === 'claiming' || (state.mode === 'dispatching' && !dispatchRecorded
+      && !state.dispatchConfirmed && !state.job.dispatchRecorded && !state.bound)) {
+      // "claiming" precedes the ACK. Very old journals also wrote
+      // "dispatching" before the gateway recorded the claim.
+      state.noDispatch = true;
+      this.block(state, 'dispatch-unconfirmed');
+    } else if (state.mode === 'new') {
+      if (dispatchRecorded) {
+        state.mode = 'dispatching';
+        state.dispatched = this.now();
+        state.dispatchConfirmed = true;
+        this.save();
+      } else await this.dispatch(state, legacy);
+    } else if (state.mode !== 'result' && !dispatchRecorded) {
+      // A live session may still exist when the gateway lost/restored state.
+      throw new TurnPaused('reservation');
     }
-    let deferred: CleanupResult | undefined;
-    const authorize = async () => {
-      try {
-        if ((await this.host.status(job.session)).status !== 'idle') {
-          deferred = 'session-busy';
-          return false;
-        }
-      } catch {
-        deferred = 'session-unavailable';
-        return false;
-      }
-      return await gateway.claimCleanup!(job);
-    };
-    const result = await work.cleanup(job, authorize);
-    if (result || deferred) await gateway.reportCleanup(job, result ?? deferred!);
+    if (state.mode === 'active' || state.mode === 'dispatching') await this.reconcile(state, legacy);
+    if (state.mode === 'result') await this.reportResult(state, legacy, retryResult);
   }
 
-  private async dispatch(state: State) {
+  private async dispatch(state: State, legacy: boolean) {
     const { job } = state;
+    if (state.session) {
+      const status = await this.status(state.session);
+      if (status === 'gone') {
+        this.block(state, 'session-unavailable');
+        return;
+      }
+      if (status !== 'idle') throw new TurnPaused(status === 'waiting' ? 'local-input' : 'uncertain');
+    }
     try {
       state.worktree = await this.work.prepare(job);
     } catch (error) {
       this.block(state, error instanceof WorkError ? error.reason : 'worktree-unavailable');
       return;
     }
-    if (state.session) {
-      try {
-        if ((await this.host.status(state.session)).status !== 'idle') {
-          this.block(state, 'needs-local-input');
-          return;
-        }
-      } catch (error) {
-        if (error instanceof ServiceHostError && error.status === 404) this.block(state, 'session-unavailable');
-        else throw error;
-        return;
-      }
-    }
     state.mode = 'claiming';
     state.dispatched = this.now();
     this.save();
     // Only this invocation may use the one-time claim ACK. A restart never replays it.
-    if (await this.gateway.report({ id: job.id, kind: 'dispatch' }) !== 'accepted') return;
+    const status = await this.gateway.report({ id: job.id, kind: 'dispatch' });
+    if (status !== 'accepted') {
+      if (status === 'paused') {
+        state.mode = 'new';
+        state.dispatched = 0;
+        this.save();
+      }
+      throw new TurnPaused('reservation');
+    }
     state.mode = 'dispatching';
+    state.dispatchConfirmed = true;
+    state.dispatched = this.now();
     this.save();
+    if (state.session) {
+      // The prep and claim can outlast the original idle check. This
+      // invocation must not use its ACK once that session is occupied.
+      let current;
+      try { current = await this.status(state.session); }
+      catch (error) {
+        this.block(state, 'dispatch-unconfirmed');
+        throw error;
+      }
+      if (current === 'gone') {
+        this.block(state, 'session-unavailable');
+        return;
+      }
+      if (current !== 'idle') {
+        this.block(state, current === 'waiting' ? 'needs-local-input' : 'dispatch-unconfirmed');
+        throw new TurnPaused(current === 'waiting' ? 'local-input' : 'uncertain');
+      }
+    }
+    if (!legacy) this.approvals?.enroll(state, state.dispatched + this.config.turnMinutes * 60_000);
+    if (state.approval) this.save();
     try {
       if (state.session) await this.host.send(state.session, promptFor(job));
       else {
@@ -348,73 +455,150 @@ export class Runner {
         });
         if (started.directory !== state.worktree || !sessionId.safeParse(started.sessionId).success
           || (state.session && state.session !== started.sessionId)) {
-          this.block(state, 'host-start-uncertain');
-          return;
+          state.dispatchConflict = true;
+        } else {
+          // The ID is only a binding. 2.8.1 does not return promptDispatched.
+          state.session = started.sessionId;
         }
-        // 2.8.1 drops promptDispatched. The ID is only a binding, not evidence
-        // of a prompt or a reason to retry; reconciliation requires a current outcome.
-        state.session = started.sessionId;
       }
     } catch {
       // The host may have acted before a timeout or restart. Never replay a dispatch blindly.
       return;
     }
-    state.mode = 'active';
+    if (!state.dispatchConflict) state.mode = 'active';
     this.save();
   }
 
-  private async bind(state: State, session: string, worktree: string): Promise<boolean> {
-    if (state.bound) return true;
-    if (await this.gateway.report({ id: state.job.id, kind: 'bound', session, worktree }) === 'stale') {
-      this.block(state, 'turn-uncertain');
-      return false;
+  private async bind(state: State, session: string, worktree: string) {
+    if (state.bound) return;
+    if (await this.gateway.report({ id: state.job.id, kind: 'bound', session, worktree }) !== 'accepted') {
+      throw new TurnPaused('reservation');
     }
     state.bound = true;
     this.save();
-    return true;
   }
 
-  private async reconcile(state: State) {
+  private async status(session: string) {
+    try {
+      const status = (await this.host.status(session)).status;
+      if (status !== 'idle' && status !== 'busy' && status !== 'waiting') throw new Error('invalid host session status');
+      return status;
+    } catch (error) {
+      // A raw 404 can also mean the host callback route is unavailable.
+      if (error instanceof ServiceHostError && error.status === 404
+        && error.code === 'SESSION_FAILED' && error.message === 'Session not found') {
+        return 'gone' as const;
+      }
+      throw error;
+    }
+  }
+
+  private expired(state: State) { return this.now() - state.dispatched >= this.config.turnMinutes * 60_000; }
+
+  private async reportResult(state: State, legacy: boolean, retry: boolean) {
+    // Recheck on retries too, including older singleton results. A terminal
+    // report releases the gateway reservation, so a timer is not sufficient.
+    if (state.session && !state.noDispatch) {
+      let status = await this.status(state.session);
+      const result = state.result;
+      const needsOutcome = result?.kind === 'ready' || result?.kind === 'question';
+      let matches = true;
+      if (retry && status === 'idle' && needsOutcome && !state.resultInterrupted && !this.invalidated(state)) {
+        const outcome = readOutcome((await this.host.lastReply(state.session)).reply, result.id);
+        matches = result.kind === 'ready' ? outcome?.state === 'ready'
+          : outcome?.state === 'question' && outcome.question === result.question;
+        status = await this.status(state.session);
+      }
+      if (status === 'waiting' || status === 'busy') {
+        if (needsOutcome) {
+          state.resultInterrupted = true;
+          this.save();
+        }
+        throw new TurnPaused(status === 'waiting' ? 'local-input' : 'uncertain');
+      }
+      if (needsOutcome) {
+        if (status === 'gone') this.block(state, 'session-unavailable');
+        else if (!matches || state.resultInterrupted || this.invalidated(state)) this.block(state, 'turn-uncertain');
+      }
+    } else if (!state.session && state.dispatched && !state.noDispatch && !(legacy && state.legacyOrphan)) {
+      throw new TurnPaused('uncertain');
+    }
+    // A retry's lost receipt cannot erase an earlier definite rejection.
+    state.terminalAttempted = true;
+    this.save();
+    if (await this.gateway.report(state.result!) !== 'accepted') {
+      state.terminalRejected = true;
+      this.save();
+      throw new TurnPaused('reservation');
+    }
+    this.reset();
+  }
+
+  private async reconcile(state: State, legacy: boolean) {
     const { job, session, worktree } = state;
     const elapsed = this.now() - state.dispatched;
+    if (state.dispatchConflict) throw new TurnPaused('uncertain');
     if (!session || !worktree) {
-      if (elapsed >= uncertainStartGrace) this.block(state, 'host-start-uncertain');
+      if (elapsed >= uncertainStartGrace) {
+        // Old gateways have no inventory or orphan receipt; keep their
+        // existing recovery for a gateway claim with no surviving LAN state.
+        if (legacy && state.legacyOrphan) this.block(state, 'host-start-uncertain');
+        else throw new TurnPaused('uncertain');
+      }
       return;
     }
-    // Finish even if binding, status, or lastReply has continually failed.
-    if (elapsed >= this.config.turnMinutes * 60_000) { this.block(state, 'turn-uncertain'); return; }
-    if (state.signal === 'deleted') { this.block(state, 'session-unavailable'); return; }
+    if (state.approval?.outstanding && !this.approvals) throw new TurnPaused('local-input');
+    await this.approvals?.flush(state, () => this.save());
+    const status = await this.status(session);
+    if (status !== 'waiting' || this.expired(state) || this.invalidated(state)) {
+      await this.approvals?.cancel(state, () => this.save());
+    }
+    if (status === 'gone') {
+      await this.approvals?.close(state, () => this.save());
+      this.block(state, 'session-unavailable');
+      return;
+    }
+    if (this.expired(state)) {
+      if (status !== 'idle') throw new TurnPaused(status === 'waiting' ? 'local-input' : 'uncertain');
+      await this.approvals?.close(state, () => this.save());
+      this.block(state, 'turn-uncertain');
+      return;
+    }
     // A saved session on its own does not establish that a new prompt reached it.
-    if ((state.mode === 'active' || job.kind === 'start') && !await this.bind(state, session, worktree)) return;
-    let status;
-    try { status = (await this.host.status(session)).status; }
-    catch (error) {
-      if (error instanceof ServiceHostError && error.status === 404) this.block(state, 'session-unavailable');
-      else throw error;
-      return;
-    }
+    if (state.mode === 'active' || job.kind === 'start') await this.bind(state, session, worktree);
     if (status === 'waiting') {
       // SDK cannot reconstruct pending permissions/forms after a missed event. Handle them in the UI.
-      if (state.signal === 'permission' || elapsed >= idleGrace) this.block(state, 'needs-local-input');
+      await this.approvals?.check(state, () => this.save());
+      if (state.signal === 'permission' || elapsed >= idleGrace) throw new TurnPaused('local-input');
       return;
     }
     if (status !== 'idle') return;
-    if (state.signal === 'failed') { this.block(state, 'host-turn-failed'); return; }
-    const outcome = readOutcome((await this.host.lastReply(session)).reply, job.id);
-    if (!outcome) {
-      if (elapsed >= idleGrace) this.block(state, 'turn-uncertain');
+    if (state.approval?.seen.length) await this.approvals?.close(state, () => this.save());
+    if (state.approval?.uncertain) { this.block(state, 'turn-uncertain'); return; }
+    if (state.mode === 'active' && this.invalidated(state)) {
+      this.block(state, state.signal === 'deleted' ? 'session-unavailable' : 'host-turn-failed');
       return;
     }
-    if (!await this.bind(state, session, worktree)) return;
+    const outcome = readOutcome((await this.host.lastReply(session)).reply, job.id);
+    if (!outcome) {
+      if (elapsed >= idleGrace) {
+        await this.approvals?.close(state, () => this.save());
+        this.block(state, 'turn-uncertain');
+      }
+      return;
+    }
+    await this.approvals?.close(state, () => this.save());
+    if (this.expired(state) || this.invalidated(state)) { this.block(state, 'turn-uncertain'); return; }
+    await this.bind(state, session, worktree);
     if (outcome.state === 'question') this.result(state, { id: job.id, kind: 'question', question: outcome.question });
     else if (outcome.state === 'blocked') this.block(state, outcome.cause ?? 'agent-blocked');
     else {
       try {
         const changes = await this.work.collectChanges(job, worktree);
-        const current = (await this.host.status(session)).status;
+        const current = await this.status(session);
         const same = readOutcome((await this.host.lastReply(session)).reply, job.id);
         if (current !== 'idle' || same?.state !== 'ready' || this.invalidated(state)
-          || this.now() - state.dispatched >= this.config.turnMinutes * 60_000) {
+          || this.expired(state)) {
           this.block(state, 'turn-uncertain');
           return;
         }

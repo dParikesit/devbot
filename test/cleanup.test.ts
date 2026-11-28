@@ -12,6 +12,7 @@ import { parseGatewayToml } from '../src/gateway/config.ts';
 import { gatewayServer } from '../src/gateway/http.ts';
 import { Store } from '../src/gateway/store.ts';
 import { takeEvent } from '../src/gateway/webhook.ts';
+import { turnProtocolHeader } from '../src/turn-protocol.ts';
 import { GitWork } from '../src/worker/git.ts';
 import { FileJournal, RemoteGateway, Runner, SessionBindings } from '../src/worker/runner.ts';
 import { FakeGitHub, configToml, scope, temp, workerSecret } from './fixtures.ts';
@@ -138,7 +139,11 @@ for (const merged of [false, true]) test(`published edits, additions and deletio
   const legacy = await fetch(`${origin}/worker/v1/next`, { method: 'POST', headers, body: '{}' });
   assert.deepEqual(await legacy.json(), { job: null }, 'old worker never sees cleanup');
   const client = new RemoteGateway({ ...scope, token: workerSecret, selection: { model: 'test/model', agent: 'devbot-builder' } },
-    f.bindings, (url, init) => fetch(String(url).replace(scope.gateway, origin), init));
+    f.bindings, (url, init) => {
+      const headers = new Headers(init?.headers);
+      headers.delete(turnProtocolHeader);
+      return fetch(String(url).replace(scope.gateway, origin), { ...init, headers });
+    });
   const admin = f.git(['rev-parse', '--absolute-git-dir'], undefined, f.wt);
   const originalIndex = readFileSync(path.join(admin, 'index'));
   await client.refresh();

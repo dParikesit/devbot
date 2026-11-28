@@ -22,7 +22,7 @@ function wire(read: () => object, add: () => object) {
     }
     assert.equal(url, 'https://api.github.com/graphql');
     assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer repo-only');
-    assert.match(query, /closedByPullRequestsReferences\(first:100\)/);
+    assert.match(query, /closedByPullRequestsReferences\(first:100,includeClosedPrs:true\)/);
     if (query.startsWith('query')) {
       assert.match(query, /issue\(number:\$issue\)/);
       assert.match(query, /pullRequest\(number:\$pull\)/);
@@ -33,7 +33,8 @@ function wire(read: () => object, add: () => object) {
     writes.push(variables);
     return Response.json(add());
   });
-  const ensure = (current = () => true) => app.ensureDevelopmentLink({ ...repo, projectTokenFile: '/unused' }, 8, pull, current);
+  const ensure = (current = () => true, candidate = pull) =>
+    app.ensureDevelopmentLink({ ...repo, projectTokenFile: '/unused' }, 8, candidate, current);
   return { writes, ensure };
 }
 
@@ -69,5 +70,42 @@ test('Development wire makes no mutation on partial, mismatched or incomplete di
     const f = wire(() => response, () => ({}));
     await assert.rejects(f.ensure(), (e) => e instanceof GitHubError && [403, 409, 502].includes(e.status));
     assert.deepEqual(f.writes, []);
+  }
+});
+
+test('Development wire verifies an existing edge after close, without trying to link a closed PR', async () => {
+  for (const state of ['CLOSED', 'MERGED']) {
+    for (const edges of [[pr.id], []]) {
+      const f = wire(() => ({ data: { repository: { ...repository(edges), pullRequest: { ...pr, state } } } }), () => ({}));
+      assert.equal(await f.ensure(() => true, { ...pull, open: false, merged: state === 'MERGED' }),
+        edges.length ? 'linked' : 'closed-unlinked');
+      assert.deepEqual(f.writes, []);
+    }
+  }
+});
+
+test('fallback comment preflight requires a bot-authored legacy URL for this PR and rechecks cancellation before POST', async () => {
+  const url = 'https://github.com/orion/rocket/pull/103', old = '<!-- devbot:turn:published -->';
+  const fallback = '<!-- devbot:development-fallback -->';
+  for (const condition of ['exact bot', 'human copy', 'wrong URL', 'canceled']) {
+    let current = true, posts = 0;
+    const app = new GitHubApp(config.appId, privateKey, config.botLogin, async (input, init) => {
+      if (String(input).endsWith('/access_tokens')) return Response.json({
+        token: 'fixture', expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+      });
+      if (init?.method === 'GET') {
+        if (condition === 'canceled') { current = false; return Response.json([]); }
+        return Response.json([{
+          body: `Devbot opened a pull request: ${condition === 'wrong URL' ? `${url}0` : url}\n\n${old}`,
+          user: { login: condition === 'human copy' ? 'maintainer' : config.botLogin },
+        }]);
+      }
+      assert.equal(init?.method, 'POST');
+      assert.equal(input, 'https://api.github.com/repos/orion/rocket/issues/8/comments');
+      posts++;
+      return Response.json({});
+    });
+    await app.comment(repo, 8, fallback, url, Date.now(), { current: () => current, legacy: { url, markers: [old] } });
+    assert.equal(posts, Number(condition === 'human copy' || condition === 'wrong URL'), condition);
   }
 });

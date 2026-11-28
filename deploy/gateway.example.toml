@@ -11,6 +11,8 @@ model = "provider-id/model-id" # Choose a concrete model available in OpenChambe
 # agent = "build" # Optional: existing primary-capable agent ID; omit to accept the OpenChamber default.
 pollSeconds = 5
 turnMinutes = 45
+# maxConcurrentTurns = 8 # Optional; no per-instance cap when omitted.
+# githubApprovals = true # Optional; also requires repo and LAN opt-ins.
 
 [repo.dParikesit.devbot]
 remote = "dParikesit/devbot"
@@ -19,6 +21,10 @@ instance = "openchamber"
 id = 123456789
 installation = 12345678
 label = "devbot"
+# maxConcurrentTurns = 5 # Default for this repo; set a positive integer to override.
+# githubApprovals = true
+# approvalOperatorIds = [123456] # Stable numeric GitHub user IDs, independent of actors.
+# approvalEpoch = "00000000-0000-4000-8000-000000000001" # Replace with a fresh UUID to revoke outstanding approvals.
 # Optional for personal Projects: mount a gateway-only credential (README: Project access).
 # projectTokenFile = "/run/secrets/project_devbot"
 actors = ["maintainer-example"]

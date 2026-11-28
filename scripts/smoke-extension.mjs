@@ -9,6 +9,10 @@ import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 
+const args = process.argv.slice(2);
+const approvals = args.length === 1 && args[0] === '--github-approvals';
+if (args.length && !approvals) throw new Error('Usage: node scripts/smoke-extension.mjs [--github-approvals]');
+const bundle = approvals ? 'dist/extension-github-approvals' : 'dist/extension';
 const parent = path.resolve('.test-tmp');
 await mkdir(parent, { recursive: true });
 const data = await mkdtemp(path.join(parent, 'extension-smoke-'));
@@ -50,7 +54,7 @@ await once(reserve, 'listening');
 const port = reserve.address().port;
 await new Promise((resolve, reject) => reserve.close((error) => error ? reject(error) : resolve()));
 const token = 'fixture-service-token';
-const start = () => spawn(process.execPath, ['dist/extension/service/main.js'], {
+const start = () => spawn(process.execPath, [`${bundle}/service/main.js`], {
   stdio: 'ignore', env: {
     OPENCHAMBER_SERVICE_PORT: String(port), OPENCHAMBER_SERVICE_TOKEN: token, OPENCHAMBER_SERVICE_DATA_DIR: data,
     NODE_EXTRA_CA_CERTS: cert,
@@ -126,6 +130,9 @@ try {
       session: { id: 'ses_ignored', parentId: null }, project: { directory: '/unrelated' },
     },
   };
+  eq((await fetch(`${api}/session-events`, {
+    headers: { authorization: 'Bearer forged', 'content-type': 'application/json' }, method: 'POST', body: JSON.stringify(event),
+  })).status, 401);
   deepEq(await (await fetch(`${api}/session-events`, {
     headers: auth, method: 'POST', body: JSON.stringify(event),
   })).json(), { ok: true });
@@ -164,7 +171,7 @@ try {
       });
     }
   } };
-  runInNewContext(await readFile('dist/extension/panel/main.js', 'utf8'), {
+  runInNewContext(await readFile(`${bundle}/panel/main.js`, 'utf8'), {
     window: { parent: host, addEventListener(kind, listener) { if (kind === 'message') receive = listener; } },
     document: { querySelector: (selector) => fields[selector] }, MessageEvent: FrameMessage,
     setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout,

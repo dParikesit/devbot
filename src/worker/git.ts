@@ -105,6 +105,7 @@ const proofSchema = z.strictObject({
   creator: z.uuid(), mask: z.number().int().min(0).max(0o777), commonId: z.string(), headLog: z.string(),
 });
 type GitContext = Awaited<ReturnType<GitWork['context']>>;
+const repoMutations = new Map<string, Promise<void>>();
 
 export interface Work {
   prepare(job: Job): Promise<string>;
@@ -124,7 +125,7 @@ export class GitWork implements Work {
     return [
       '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.attributesFile=/dev/null',
       '-c', 'core.autocrlf=false', '-c', 'submodule.recurse=false', '-c', 'fetch.recurseSubmodules=false', '-c', 'gc.auto=0',
-      '-c', 'http.followRedirects=false',
+      '-c', 'maintenance.auto=false', '-c', 'http.followRedirects=false',
       ...args,
     ];
   }
@@ -138,6 +139,22 @@ export class GitWork implements Work {
   }
   private git(cwd: string, args: string[], extra: NodeJS.ProcessEnv = {}, limit?: number, data?: Buffer) {
     return run('git', this.gitArgs(args), cwd, this.gitEnv(extra), limit, 45_000, data);
+  }
+
+  // Linked checkouts can share a common directory even with different local
+  // paths. Hold this only for worker Git operations, never for an agent turn.
+  private async mutateRepo<T>(c: GitContext, operation: (common: string) => Promise<T>) {
+    const common = await realpath(decode(await this.git(c.source, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim());
+    const previous = repoMutations.get(common);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    repoMutations.set(common, held);
+    await previous;
+    try { return await operation(common); }
+    finally {
+      release();
+      if (repoMutations.get(common) === held) repoMutations.delete(common);
+    }
   }
 
   private async context(job: Pick<Job, 'repo' | 'route' | 'issue' | 'worktree'>) {
@@ -193,46 +210,45 @@ export class GitWork implements Work {
   async prepare(job: Job): Promise<string> {
     try {
       const c = await this.context(job);
-      const upstream = job.pull ? job.branch : job.base;
-      const fetchRef = `refs/devbot/fetched/${job.issue}`;
-      const remote = c.origin.protocol === 'ssh' ? `git@github.com:${job.repo}.git` : `https://github.com/${job.repo}.git`;
-      let ssh: NodeJS.ProcessEnv = {};
-      if ((c.origin.protocol === 'ssh') !== (c.mapping.sshIdentity === 'deploy-key')) return fail('worktree-unavailable');
-      if (c.origin.protocol === 'ssh') {
-        const identity = path.join(this.dataDir, 'ssh', job.repo);
-        const stat = await lstat(identity);
-        if (await realpath(identity) !== identity || !stat.isFile() || (stat.mode & 0o077)
-          || stat.uid !== process.getuid?.()) return fail('worktree-unavailable');
-        ssh = { GIT_SSH_COMMAND: `${sshCommand} -i ${shellQuote(identity)}` };
-      }
-      const refspec = `+refs/heads/${upstream}:${fetchRef}`;
-      if (this.fetchForTest) await this.fetchForTest(c.source, remote, refspec);
-      else await this.git(c.source, ['fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', remote, refspec], ssh);
-      if (job.pull) {
-        if (decode(await this.git(c.source, ['rev-parse', fetchRef])).trim() !== job.expected) return fail('worktree-unavailable');
-      } else {
-        await this.git(c.source, ['merge-base', '--is-ancestor', job.rootSha, fetchRef]);
-      }
-      const exists = await lstat(c.worktree).then(() => true, (error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return false;
-        throw error;
-      });
-      if (!exists) {
-        if (job.kind !== 'start' || job.branch !== branchFor(job.issue)) return fail('worktree-unavailable');
-        // Git may use a pre-existing empty directory. Reserve the path ourselves
-        // so adoption, including after a crash, can never create deletion proof.
-        await mkdir(c.worktree, { mode: 0o700 });
-        const created = await directoryIdentity(c.worktree).catch(() => null);
-        await this.git(c.source, ['worktree', 'add', '-b', job.branch, '--', c.worktree, job.rootSha]);
-        if (created) await this.recordCreation(c, job, created);
-      }
-      await this.assertWorktree(c, job);
-      if (job.clean) {
-        const result = await this.capture(job, c.worktree, false);
-        if (result.changes.length) return fail('worktree-unavailable');
-      }
-      return c.worktree;
+      return await this.mutateRepo(c, () => this.prepareTree(job, c));
     } catch { return fail('worktree-unavailable'); }
+  }
+
+  private async prepareTree(job: Job, c: GitContext) {
+    const upstream = job.pull ? job.branch : job.base;
+    const fetchRef = `refs/devbot/fetched/${job.issue}`;
+    const remote = c.origin.protocol === 'ssh' ? `git@github.com:${job.repo}.git` : `https://github.com/${job.repo}.git`;
+    let ssh: NodeJS.ProcessEnv = {};
+    if ((c.origin.protocol === 'ssh') !== (c.mapping.sshIdentity === 'deploy-key')) return fail('worktree-unavailable');
+    if (c.origin.protocol === 'ssh') {
+      const identity = path.join(this.dataDir, 'ssh', job.repo);
+      const stat = await lstat(identity);
+      if (await realpath(identity) !== identity || !stat.isFile() || (stat.mode & 0o077)
+        || stat.uid !== process.getuid?.()) return fail('worktree-unavailable');
+      ssh = { GIT_SSH_COMMAND: `${sshCommand} -i ${shellQuote(identity)}` };
+    }
+    const refspec = `+refs/heads/${upstream}:${fetchRef}`;
+    if (this.fetchForTest) await this.fetchForTest(c.source, remote, refspec);
+    else await this.git(c.source, ['fetch', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head', remote, refspec], ssh);
+    if (job.pull) {
+      if (decode(await this.git(c.source, ['rev-parse', fetchRef])).trim() !== job.expected) return fail('worktree-unavailable');
+    } else {
+      await this.git(c.source, ['merge-base', '--is-ancestor', job.rootSha, fetchRef]);
+    }
+    if (!await statIfPresent(c.worktree)) {
+      if (job.kind !== 'start' || job.branch !== branchFor(job.issue)) return fail('worktree-unavailable');
+      // Reserve the path so adoption, including after a crash, cannot create deletion proof.
+      await mkdir(c.worktree, { mode: 0o700 });
+      const created = await directoryIdentity(c.worktree).catch(() => null);
+      await this.git(c.source, ['worktree', 'add', '-b', job.branch, '--', c.worktree, job.rootSha]);
+      if (created) await this.recordCreation(c, job, created);
+    }
+    await this.assertWorktree(c, job);
+    if (job.clean) {
+      const result = await this.capture(job, c.worktree, false);
+      if (result.changes.length) return fail('worktree-unavailable');
+    }
+    return c.worktree;
   }
 
   private proofFile(job: Pick<Job, 'repo' | 'issue'>) {
@@ -537,19 +553,25 @@ export class GitWork implements Work {
   }
 
   async cleanup(job: Cleanup, authorize: () => Promise<boolean>): Promise<CleanupResult | null> {
+    try {
+      const c = await this.context(job);
+      return await this.mutateRepo(c, (common) => this.cleanupTree(job, authorize, c, common));
+    } catch {
+      return 'local-provenance-unavailable';
+    }
+  }
+
+  private async cleanupTree(job: Cleanup, authorize: () => Promise<boolean>, c: GitContext, common: string) {
     const branch = branchFor(job.issue);
     const ref = `refs/heads/${branch}`;
     const parked = `${job.worktree}.cleanup-${job.id}`;
     const checkpoint = path.join(this.dataDir, `cleanup-v2-${job.id}.json`);
-    let c: GitContext;
     let proof: z.infer<typeof proofSchema>;
     let phase: 'parking' | 'archiving' | 'protected-archive' | 'restoring' | 'rolled-back' | 'done' | undefined;
     try {
-      c = await this.context(job);
       const saved = readPrivate(this.proofFile(job), 8192);
       if (!saved) return 'local-provenance-unavailable';
       proof = proofSchema.parse(JSON.parse(saved));
-      const common = decode(await this.git(c.source, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
       if (proof.creator !== job.creator || proof.route !== job.route || proof.root !== job.rootSha || proof.worktree !== c.worktree
         || proof.commonId !== await directoryIdentity(common)
         || proof.common !== common || path.dirname(proof.admin) !== path.join(common, 'worktrees')) return 'local-provenance-unavailable';

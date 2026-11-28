@@ -68,6 +68,21 @@ test('Project sync resolves each existing item, Status field and option across p
   assert.ok(f.bearers.every((b) => b === 'Bearer installation'));
 });
 
+test('Project wire updates GitHub’s In Progress option and prefers the exact spelling over variants', async () => {
+  const defaultCase = item(1, 1);
+  defaultCase.project.field.options[2].name = 'In Progress';
+  const exact = item(2, 1);
+  exact.project.field.options.unshift({ id: 'variant', name: 'In Progress' });
+  const ambiguous = item(3, 1);
+  ambiguous.project.field.options[2].name = 'IN PROGRESS';
+  ambiguous.project.field.options.push({ id: 'variant', name: 'In Progress' });
+  const f = fixture(() => ({ data: page([defaultCase, exact, ambiguous]) }));
+  await assert.rejects(f.app.setProjectStatus(repo, 7, 'inProgress', current), /status-option-unavailable \(project #3\)/);
+  assert.deepEqual(f.writes, [1, 2].map((n) => ({
+    projectId: `p${n}`, fieldId: `field${n}`, itemId: `item${n}`, value: { singleSelectOptionId: `${n}:2` },
+  })));
+});
+
 test('empty memberships, closed issues, and reopened or not-completed issues on a Done retry cause no Project mutation', async () => {
   for (const [status, data] of [
     ['todo', page([])], ['inReview', page([item(1)], null, 'CLOSED', 'COMPLETED')],

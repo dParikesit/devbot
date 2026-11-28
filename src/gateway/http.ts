@@ -1,7 +1,11 @@
 import { createServer } from 'node:http';
+import { approvalPath, approvalPolicyRequest, approvalProtocol, approvalProtocolHeader, approvalRequest } from '../approval-transport.ts';
 import { MAX_REPORT, MAX_WEBHOOK, HttpError, body, cleanupProtocol, cleanupReportSchema, json, parseJson, reportSchema, sameSecret } from '../common.ts';
+import { maxTurnPollBytes, turnNext, turnPollSchema, turnProtocol, turnProtocolHeader, turnReport } from '../turn-protocol.ts';
 import type { Engine } from './engine.ts';
 import { takeEvent, verifyWebhook } from './webhook.ts';
+
+const workerPath = '/worker/v1/';
 
 export function gatewayServer(engine: Engine, webhookSecret: string) {
   let pending = 0;
@@ -21,38 +25,64 @@ export function gatewayServer(engine: Engine, webhookSecret: string) {
         if (typeof delivery !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(delivery) || typeof event !== 'string') {
           throw new HttpError(400, 'missing-webhook-headers');
         }
-        const intake = takeEvent(event, parseJson(raw), engine.config, delivery);
+        const candidate = takeEvent(event, parseJson(raw), engine.config, delivery, (repoId) => engine.approvals.policy(repoId));
+        const intake = candidate?.kind === 'approval' && !engine.approvals.accepts(candidate.comment) ? null : candidate;
         const result = engine.store.accept(delivery, intake, Date.now());
         if (result === 'full') throw new HttpError(503, 'inbox-full');
         return json(res, 202, { status: intake ? result : 'ignored' });
       }
-      if (req.method === 'POST' && (path === '/worker/v1/config' || path === '/worker/v1/next' || path === '/worker/v1/report')) {
+      const negotiated = path === `${workerPath}${turnNext}` || path === `${workerPath}${turnReport}`;
+      if (req.method === 'POST' && (negotiated || path === approvalPath || path === `${workerPath}config`
+        || path === `${workerPath}next` || path === `${workerPath}report`)) {
         const id = req.headers['x-devbot-instance'];
         const identity = typeof id === 'string' && engine.config.instances.get(id);
         if (!identity || !sameSecret(req.headers.authorization, `Bearer ${identity.token}`)) throw new HttpError(401, 'worker-unauthorized');
-        if (path === '/worker/v1/config') {
+        const instance = identity.snapshot.instance;
+        const asksForTurns = req.headers[turnProtocolHeader] === turnProtocol;
+        if (path === approvalPath) {
+          if (req.headers[approvalProtocolHeader] !== approvalProtocol) throw new HttpError(404, 'not-found');
+          if (req.headers['x-devbot-config'] !== identity.snapshot.revision) throw new HttpError(409, 'stale-config');
+          const value = parseJson(await body(req, 4096));
+          res.setHeader(approvalProtocolHeader, approvalProtocol);
+          if (approvalPolicyRequest.safeParse(value).success) return json(res, 200, engine.approvals.pins(instance));
+          const request = approvalRequest.safeParse(value);
+          if (!request.success) throw new HttpError(400, 'invalid-approval-request');
+          return json(res, 200, await engine.approvals.request(instance, request.data, () => !res.destroyed));
+        }
+        if (path === `${workerPath}config`) {
           await body(req, 1024);
+          if (asksForTurns) res.setHeader(turnProtocolHeader, turnProtocol);
           return json(res, 200, identity.snapshot);
         }
+        if (negotiated !== asksForTurns) throw new HttpError(404, 'not-found');
         if (req.headers['x-devbot-config'] !== identity.snapshot.revision) throw new HttpError(409, 'stale-config');
-        if (path === '/worker/v1/next') {
+        if (negotiated) res.setHeader(turnProtocolHeader, turnProtocol);
+        if (path === `${workerPath}${turnNext}`) {
+          const poll = turnPollSchema.safeParse(parseJson(await body(req, maxTurnPollBytes)));
+          if (!poll.success) throw new HttpError(400, 'invalid-turn-inventory');
+          return json(res, 200, await engine.pollTurns(instance, poll.data.owned));
+        }
+        if (path === `${workerPath}next`) {
           const raw = await body(req, 1024);
           const wantsCleanup = !!raw.length && (parseJson(raw) as { cleanup?: unknown } | null)?.cleanup === cleanupProtocol;
-          const job = await engine.next(identity.snapshot.instance);
-          return json(res, 200, { job, ...(!job && wantsCleanup ? { cleanup: await engine.nextCleanup(identity.snapshot.instance) } : {}) });
+          const job = await engine.next(instance);
+          const cleanup = !job && wantsCleanup ? { cleanup: await engine.nextCleanup(instance) } : {};
+          // A null legacy offer is normally interpreted as a completed outcome.
+          if (engine.legacyWorkerBlocked(instance)) throw new HttpError(409, 'turn-protocol-required');
+          return json(res, 200, { job, ...cleanup });
         }
         const value = parseJson(await body(req, MAX_REPORT));
         const cleanup = cleanupReportSchema.safeParse(value);
         if (cleanup.success) {
           const { data } = cleanup;
           const status = data.kind === 'cleanup-claim'
-            ? await engine.claimCleanup(identity.snapshot.instance, data.id, data.tree)
-            : engine.reportCleanup(identity.snapshot.instance, data.id, data.result);
+            ? await engine.claimCleanup(instance, data.id, data.tree, negotiated)
+            : engine.reportCleanup(instance, data.id, data.result);
           return json(res, 200, { status });
         }
         const report = reportSchema.safeParse(value);
         if (!report.success) throw new HttpError(400, 'invalid-report');
-        const result = engine.report(identity.snapshot.instance, report.data);
+        const result = negotiated ? engine.reportTurn(instance, report.data) : engine.report(instance, report.data);
         return json(res, result === 'invalid' ? 409 : 200, { status: result });
       }
       throw new HttpError(404, 'not-found');

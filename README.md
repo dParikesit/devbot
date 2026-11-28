@@ -96,6 +96,7 @@ model = "openai/gpt-6.2-sol-ultrafast" # Example only; use a concrete model avai
 # agent = "build" # Optional: an existing primary-capable agent ID.
 pollSeconds = 5
 turnMinutes = 45
+# maxConcurrentTurns = 8
 
 [repo.dParikesit.devbot]
 remote = "dParikesit/devbot"
@@ -108,6 +109,7 @@ worktreeRoot = "devbot"
 sshIdentity = "none"
 # baseBranch = "staging"
 # actors = ["dparikesit"]
+# maxConcurrentTurns = 5
 ```
 
 - `remote` must match the table's owner/repo (case-insensitive); quote any TOML segment containing a dot, e.g. `[repo.example."service.dev"]`. Each repo maps to exactly one instance. The instance table name is the case-sensitive lowercase ID; no separate `id` field is needed in that table.
@@ -117,6 +119,7 @@ sshIdentity = "none"
 - The worker fetches the branch into a private ref just before creating the worktree and checks that the offered pin is still in the fetched history. If the branch fast-forwards again after the gateway read, the worktree still uses the offered pin; if it no longer contains that commit or cannot be fetched, Devbot stops. Devbot never runs `git pull` in the original checkout, and it never re-pins a repeated offer, clarification, or revision.
 - `actors` optionally restricts who can trigger **any** Devbot action; it never grants GitHub access. A maintainer/admin must apply the label; replies and revisions require write access or higher. Omit `actors` to rely on those GitHub roles alone.
 - `pollSeconds` controls how often the LAN worker checks the gateway (3–60, default 5); GitHub still sends events by webhook. `turnMinutes` is the worker's deadline for reconciling one dispatched turn (3–120, default 45, including downtime); it **does not abort** a running OpenChamber turn. Inspect the session locally if a turn times out.
+- `maxConcurrentTurns` is a positive integer. Put it in an instance table to cap that worker across its repos; omit it for no per-instance cap. Put it in a repo table to override the default of **5** concurrent turns for that repo. Both limits apply to reserved turns, including offers the worker has not dispatched. Lowering a limit does not evict turns. A busy repo does not block eligible work in another repo, and the gateway-wide intake limit is separate. Publication is serialized.
 
 Keep the TOML, App PEM and webhook secret private and readable by the gateway's mapped user (container UID `1000` by default; file-backed Compose secrets use host permissions). Don't loosen permissions to make mounts work. Do not copy the TOML to the LAN.
 
@@ -126,7 +129,7 @@ Point public DNS `A` (and `AAAA` only if the VPS serves IPv6) for `devbot.homela
 
 For a proxy running on the VPS host, use the HTTP upstream `http://127.0.0.1:8080`. Compose publishes gateway port 8080 only to host loopback; `HOST=0.0.0.0` is the listener **inside** the container, not a host bind. Use Docker Engine 28 or later for loopback-only publishing; older versions can expose localhost-published ports to the same L2 network. For a proxy in a container, use the [same Docker network without a host port](#containerized-reverse-proxy).
 
-Forward only these exact paths and methods, without redirects, path rewrites or added query strings:
+Forward only these exact endpoints and methods, without redirects or rewrites. Preserve `?turns=1` on negotiated worker requests:
 
 | Method and path | Gateway request-body cap |
 | --- | ---: |
@@ -134,9 +137,11 @@ Forward only these exact paths and methods, without redirects, path rewrites or 
 | `POST /github/webhook` | 1,048,576 bytes |
 | `POST /worker/v1/config` | 1,024 bytes |
 | `POST /worker/v1/next` | 1,024 bytes |
+| `POST /worker/v1/next?turns=1` | 4,096 bytes |
 | `POST /worker/v1/report` | 3,000,000 bytes |
+| `POST /worker/v1/report?turns=1` | 3,000,000 bytes |
 
-If the proxy uses a single body cap, allow at least **3,000,000 bytes**. Preserve `X-Hub-Signature-256`, `X-GitHub-Delivery` and `X-GitHub-Event` and the **exact webhook body bytes**. The gateway checks the HMAC before parsing GitHub's JSON; don't decode and re-encode the body. Preserve `Authorization`, `X-Devbot-Instance` and `X-Devbot-Config` for worker requests. Do not log credentials or request bodies. If the LAN has a stable public egress IP, consider an ingress allowlist on the worker routes.
+If the proxy uses a single body cap, allow at least **3,000,000 bytes**. Preserve `X-Hub-Signature-256`, `X-GitHub-Delivery` and `X-GitHub-Event` and the **exact webhook body bytes**. The gateway checks the HMAC before parsing GitHub's JSON; don't decode and re-encode the body. Preserve `Authorization`, `X-Devbot-Instance` and `X-Devbot-Config` for worker requests and `X-Devbot-Turns` in both directions. Do not log credentials or request bodies. If the LAN has a stable public egress IP, consider an ingress allowlist on the worker routes.
 
 From the VPS checkout root (no `deploy/.env` required):
 
@@ -159,7 +164,7 @@ npm run build:extension
 realpath dist/extension
 ```
 
-In OpenChamber **Settings → Extensions**, add the absolute path printed above as seen by the OpenChamber server. Approve the service, session control and transcript capabilities. The extension does not request permission to answer approval prompts or forms.
+In OpenChamber **Settings → Extensions**, add the absolute path printed above as seen by the OpenChamber server. Approve the service, session control and transcript capabilities. The default build does not request permission to answer approval prompts or forms.
 
 In the **Devbot** panel enter only:
 
@@ -169,44 +174,88 @@ In the **Devbot** panel enter only:
 | Instance ID | `openchamber` |
 | Instance token | The value from step 5 |
 
-Click **Verify and save**, review the model and agent, then click **Confirm selection and save** if they are what you intended. The worker stores the accepted pair with the connection. A different model, agent, or switch to the host default pauses polling until confirmed locally; changing TOML alone does not authorize a new selection. This checks the connection, token and configuration shape, not catalog availability, Git or validation. The token is masked and never returned to the panel. There is no extra LAN settings file to create. The worker runs without an open panel.
+Click **Verify and save**, review the model and agent, then click **Confirm selection and save** if they are what you intended. The worker stores the accepted pair with the connection. A different model, agent, or switch to the host default pauses polling until confirmed locally; changing TOML alone does not authorize a new selection. This checks the connection, token and configuration shape, not catalog availability, Git or validation. The token is masked and never returned to the panel. The worker runs without an open panel.
 
 ### 8. GitHub — smoke-test a label, reply and revision
 
 1. In the disposable repo, open a small issue asking for a one-line docs change. To exercise clarification, explicitly ask Devbot to get your choice of wording before editing. As a **maintainer/admin** allowed by `actors`, apply the configured `devbot` label. Look for the queued/started comments and one OpenChamber session in a `devbot/issue-<number>` worktree branch.
 2. If Devbot posts a clarification, copy its exact turn ID and post a new issue comment starting with `@my-devbot answer <turn-id> Use the wording "Devbot smoke test."`. Replace `my-devbot` and `<turn-id>`. The same session should resume and produce one open PR targeting the chosen base. Check **Development** on both pages: the issue should list that PR, and the PR should list that issue. The issue should stay open and, if the preview is available, show **In review**.
 3. On the tracked PR's Conversation tab, post `@my-devbot revise Change the wording to "Devbot smoke test passed."` as a user with at least write access. Devbot should update the same PR and reuse the same session. You can also request a revision on the original issue if it was manually closed; Devbot does not reopen it.
-4. Review and merge the tracked PR yourself. Verify the issue closes as completed, including with `baseBranch = "staging"`. On a separate disposable issue, close the PR without merging and verify the issue stays open and its Project is not marked Done. In both cases, verify the original worktree path and Git registration are retired and the local branch is removed, with a recovery archive retained. Devbot never merges.
+4. Review and merge the tracked PR yourself. Verify the issue closes as completed, including with `baseBranch = "staging"`. On a separate disposable issue, close the PR without merging and verify the issue stays open, native status returns to **Todo**, and the existing Project item returns to **Ready**. In both cases, verify the original worktree path and Git registration are retired and the local branch is removed, with a recovery archive retained. Devbot never merges.
 
 In the smoke test, verify that the session uses the intended model and agent on **start and continuation**. Commands must start the comment; the optional `[bot]` suffix is accepted. Edited comments, unrelated threads, bot commands and stale turn IDs are ignored. `@my-devbot retry` retries only an exhausted publication of **the same captured changes**; it does not start a new turn.
 
 Devbot tells the coding agent to run the relevant repository checks (tests, lint, type checks, and build as applicable) before reporting `ready`, and to report `blocked` if a required check fails or cannot run. Questions and early blockers do not require checks. Devbot verifies the turn and captures only allowed worktree changes, but does not independently run or verify project checks. Keep normal human review and branch protections.
 
+## Optional: tool approvals from GitHub comments
+
+This bridge is **off by default**. It needs an opt-in on the gateway instance, the gateway repository, and the LAN host. It uses the existing GitHub App installation, Issues and Issue comment events, and repository grants. It adds no GitHub permissions.
+
+1. **Gateway operator:** In the intended instance and repository TOML tables, set `githubApprovals = true`. In that repository table set `approvalOperatorIds = [123456]` to the trusted approvers’ numeric GitHub account IDs. This list is separate from `actors`; it grants no intake, revision or publication authority. An approver must still have current repository access verified by GitHub. Apply the gateway config and leave other repositories off. To explicitly invalidate every outstanding reference for a repository while keeping it enabled, set or replace its `approvalEpoch` with a fresh UUID.
+2. **LAN operator:** Build the separate artifact with `npm run build:extension -- --github-approvals`. In OpenChamber 2.8.1 or later, install `dist/extension-github-approvals` **in place of** the default Devbot artifact, using the same guest identity. Review and approve the new **session answers** capability in OpenChamber. Rebuilding or restarting Devbot does not grant it. OpenChamber’s capability can answer permissions and forms across sessions; Devbot uses only exact per-request tool answers in its own dedicated sessions. Approve this capability only if you trust the guest, LAN and gateway operators.
+3. **LAN operator:** Retrieve the current policy pins for the already saved connection using the command below. Review the gateway, instance, and intended repositories with the gateway operator. Keep only the repository entries you intend to enable. Save the reviewed object as `github-approvals-v1.json` in the same service data directory as `bootstrap-v1.json`, owned by the service user and mode `0600`. A new `generation` UUID is needed each time you re-enable locally. `dedicatedSessions: true` confirms that operators will leave the opted-in Devbot session dedicated to its own run; inspect the request locally without initiating another prompt in that session.
+
+```sh
+node --input-type=module - /absolute/path/to/devbot-service-data <<'JS'
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+const { gateway, instance, token } = JSON.parse(readFileSync(join(process.argv[2], 'bootstrap-v1.json'), 'utf8'));
+const url = new URL(gateway);
+if (url.protocol !== 'https:' || url.origin !== gateway) throw new Error('Expected the saved HTTPS gateway origin');
+const headers = { authorization: `Bearer ${token}`, 'x-devbot-instance': instance, 'content-type': 'application/json' };
+async function request(endpoint, body, extra = {}) {
+  const response = await fetch(`${gateway}/worker/v1/${endpoint}`, {
+    method: 'POST', redirect: 'error', headers: { ...headers, ...extra }, body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`Gateway returned HTTP ${response.status}`);
+  if (endpoint === 'approvals' && response.headers.get('x-devbot-approvals') !== '1') throw new Error('Gateway did not negotiate approvals');
+  return response.json();
+}
+const { revision } = await request('config', {});
+const { repositories } = await request('approvals', { kind: 'policies' }, {
+  'x-devbot-config': revision, 'x-devbot-approvals': '1',
+});
+console.log(JSON.stringify({ gateway, instance, generation: randomUUID(), dedicatedSessions: true, repositories }, null, 2));
+JS
+```
+
+**Approver:** When Devbot posts a reference on the original issue, inspect the exact pending tool request in OpenChamber before approving. Post a **new** issue comment containing exactly `@my-devbot approve <ref>` to allow it once or `@my-devbot deny <ref>` to deny (use the shown bot and reference). Submit it on the original issue, with no Markdown, extra text or edited comment. A command from a PR, another issue, a bot or an identified App-mediated comment cannot grant permission. The gateway checks the signed delivery and re-reads both the exact comment and the approver's repository access before handing off the first verified decision. A later comment cannot overwrite that decision. If you change your mind or the reference is unusable, settle the request in OpenChamber. The notice intentionally contains no request ID, tool name, arguments, model text, paths or secrets.
+
+**Verify and revoke:** Use a held, harmless permission in a new dedicated Devbot session, on a repository you intend to authorize. Confirm there is one notice on the original issue and that an unauthorized comment has no effect before testing a permitted **deny**. References expire after at most five minutes and no later than the turn deadline. OpenChamber 2.8.1 does not identify the exact prompt in permission events, so only a genuine callback received for a fresh, already-bound dedicated session qualifies. Early or missed callbacks, revisions, subagents, forms and pages remain local. Devbot tracks one active reference per turn; another request that arrives while it is outstanding stays local. A wait retains a scheduler slot; a local decision or ambiguous native reply never causes Devbot to re-answer or restart the agent.
+
+To revoke immediately on the LAN, withdraw the OpenChamber session answers grant and remove the private opt-in file. On the gateway, disable either opt-in or rotate `approvalEpoch` and apply the new configuration. An observed disable and later re-enable creates a new durable policy generation even if the TOML otherwise matches. For an offline edit that the gateway never observed, rotate `approvalEpoch` before starting it again. Refresh the LAN pins and use a fresh local generation on re-enrollment. Revocation cannot recall an SDK call that already started. Keep LAN and gateway clocks synchronized so they agree on reference and claim expiry.
+
+Older gateways do not serve the approval route, and older/default workers do not request it; normal turns still work without the bridge. Let any active approval turn reconcile before switching to an older worker that cannot read its journal. An old gateway binary must not open an upgraded SQLite file.
+
 ## Issue status and close on merge
 
-- **Todo** is queued for a new turn, including answers and revisions. **In progress** is queued when the worker reports the session/worktree binding, not when it first polls or claims a job. **In review** is queued only after Devbot verifies the open PR and the exact published head. Clarifications and blocked turns leave the last status unchanged; retrying publication is not a new turn. Very fast turns may skip intermediate updates. If GitHub has already closed an issue or Devbot finds a verified merge first, it skips open-status updates.
+- **Todo** is queued for a new turn, including answers and revisions. **In progress** is queued when the worker reports the session/worktree binding, before a PR is needed. **In review** is queued when Devbot verifies an open PR and its published head. An unmerged close invalidates that review status and returns idle, open issues to **Todo** without dispatching a turn. A verified reopen restores **In review** unless a newer turn is active. Status follows that turn and its verified publication if work is already underway. Very fast turns may skip intermediate updates.
 - [GitHub Issue Status](https://docs.github.com/en/issues/tracking-your-work-with-issues/learning-about-issues/about-issue-statuses) must be available on the repository (public preview). The App's existing repository **Issues: Read & write** permission is enough for native status. An account without the preview can still update Projects, publish, and close issues on merge.
-- Devbot discovers the issue's existing GitHub Projects (v2) items at each transition. It sets each item's single-select **Status** field using that Project's own option IDs. No board ID, membership changes, or GitHub built-in status sync is required. Leave conflicting bidirectional sync or automation rules disabled: GitHub can independently change or reopen the issue.
+- Devbot discovers the issue's visible, existing GitHub Projects (v2) items at each transition. It sets each item's single-select **Status** field using that Project's own option IDs. Devbot owns the transitions below; GitHub and Project automation may independently write status, including in response to Development linking. No board ID, membership changes, or GitHub built-in status sync is required.
 
-| Devbot event | Native issue status | Project Status option (exact name) |
+| Devbot event | Native issue status | Project Status option |
 | --- | --- | --- |
 | Start, answer, or revision queued | Todo | Ready |
 | Worker bound to session/worktree | In progress | In progress |
 | Published PR and head verified | In review | In review |
+| Tracked PR closes unmerged; issue open and no newer active turn | Todo | Ready |
+| Tracked PR verified reopened; issue open and no newer active turn | In review | In review |
 | Tracked merge verified and issue closed as completed | Done (GitHub sets it on close) | Done |
 
-**Backlog** is for work not yet queued; Devbot never sets it. A Project without the required field or option is left unchanged. Zero visible Project items is a normal no-op and is logged per issue and transition. Devbot skips open-status moves on closed issues and does not move a reopened or not-planned issue to **Done** on a delayed retry.
+**Backlog** is for work not yet queued; Devbot never sets it. Each option is matched exactly first, then by a unique case-insensitive match (for example, **In Progress**). A Project without the required field or an unambiguous option is left unchanged. Zero visible Project items is a normal no-op. Devbot skips open-status moves on closed issues and does not move a reopened or not-planned issue to **Done** on a delayed retry.
 
-- GitHub can [automatically close a linked issue](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/managing-auto-closing-issues) when its PR merges into the default branch. Devbot still verifies the tracked merge against its saved target (including `staging`), closes the issue if still open, and reconciles Project **Done** for a completed issue. An unmerged close does neither. GitHub's own [open-issue status rules](https://docs.github.com/en/issues/tracking-your-work-with-issues/learning-about-issues/about-issue-statuses#automatic-status-changes) may move **In review** back to **In progress** when the last ready PR closes unmerged.
-- Devbot's status and close requests run in one background lane. It re-reads issue state and discards superseded work; an outside close or reopen between a read and a write can still race. Native and Project status have independent, bounded retries. A Project failure does not retry a completed close or stop publication.
+- GitHub can [automatically close a linked issue](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/managing-auto-closing-issues) when its PR merges into the default branch. Devbot verifies the tracked merge against its saved target (including `staging`). Project **Done** requires evidence that the tracked PR closed the issue as completed or that the completed closure followed Devbot's recorded close request. Before sending a close, Devbot checks close/reopen history and fresh REST state. An issue reopened after the merge or after an ambiguous close is preserved. Missing or inconsistent evidence is retried within a bounded budget; see `merge close` logs if Devbot stops without completing the issue.
+- Devbot's status and close requests run in one background lane. Native and Project status have independent, bounded retries. A Project failure does not retry a completed close or stop publication. GitHub does not offer an atomic conditional issue PATCH; an outside close or reopen between the last read and the write can still race.
+- GitHub's PR webhooks do not identify the exact reopen event in the timeline. A same-second close cannot override a saved open observation or reopen signal, even if a timeline read appears complete. Devbot records exact tracked reopen signals when received, so they can prevent a stale reset or cleanup during an API outage. It waits for a verified closure with a strictly later `closed_at`, and logs when verification retries run out. Restoring review still requires a newer verified open state.
 
 ### Development sidebar link
 
 Publishing a verified open PR queues a native link between the original issue and that PR. The gateway uses the public GraphQL [`addCloseIssueReferences`](https://docs.github.com/en/graphql/reference/issues#mutation-addcloseissuereferences) mutation, added in the [August 26, 2026 schema](https://docs.github.com/en/graphql/overview/changelog/2026#schema-changes-for-2026-08-26). It checks the issue's `closedByPullRequestsReferences` before writing and in the mutation response. A revision or restart can therefore reuse the exact PR without duplicating a link, removing other links, or changing anyone's description. This works with the configured base; the gateway never retargets the PR.
 
-The [plain issue URL](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/autolinked-references-and-urls) in the description and the issue comment are navigation aids, not proof of a Development link. GitHub's [linking rules](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue) interpret a description such as `Closes #7` **only** when the PR targets its base repository's default branch (`Closes owner/repo#7` for a different repository). A closing keyword in a commit does not list its PR in Development. Manual links have no documented default-branch restriction: the PR sidebar is same-repository only, while the issue sidebar can select another repository. Devbot supports only the mapped, same-repository issue and PR; it never links a fork or cross-repo pair.
+Development is the primary link. Publication and revision notices omit the PR URL, and generated PR text avoids [autolinkable issue references](https://docs.github.com/en/get-started/writing-on-github/working-with-advanced-formatting/autolinked-references-and-urls). Devbot verifies the saved issue marker and links only the mapped, same-repository issue and PR, including non-default bases. Existing PR descriptions and posted comments remain as written.
 
-Roll out this feature by updating the **VPS gateway**; it uses the existing repository installation token and durable effects queue. No new App grants, LAN update, SQLite migration or Project credential is required for linkage. There's no historical scan. An old PR is eligible at its next verified open revision; a PR already closed before the link runs is skipped. GitHub documents a limit of ten links. If GitHub denies the operation or the edge cannot be confirmed, the gateway retries independently of status, merge and cleanup, then queues an issue notice after eight unsuccessful attempts. It never substitutes a text reference as success.
+Linkage uses the existing repository installation token. An old PR is eligible at its next verified open revision. A verified closed PR is checked for an existing link; Devbot does not try to add one after close. If an edge is absent on the closed PR or cannot be confirmed after eight attempts, Devbot can post one fallback notice with the verified PR's URL. An older publication notice replaces that fallback only if GitHub confirms that Devbot already posted the same URL. GitHub documents a limit of ten links.
 
 ### Local cleanup after PR close
 
@@ -222,7 +271,7 @@ The gateway verifies the issue marker, author, PR number, both repository IDs, b
 
 Cleanup requires Git's `files` ref backend and `rev-parse --show-ref-format`, 64-bit Linux x86-64/arm64, `/proc`, and `/usr/bin/python3` with the standard library. The filesystem must support listing visible extended attributes and inode flags. Unknown metadata, unexpected modes/ownership, links or mount boundaries retain the data. No administrator-only metadata guarantee is implied. Leave checkouts and archives alone while the worker is acting; external writers and PR changes cannot be locked atomically with local Git.
 
-Update both the gateway and LAN worker for these guards (cleanup protocol **5**, upstream SQLite schema **4**). Mixed versions can process ordinary jobs, but do not negotiate cleanup. There is no backfill of creation receipts. When upgrading an installation that already has cleanup enabled, pause the old worker and let any in-flight operation finish before upgrading. Updated gateways only offer cleanup to updated workers. Inspect earlier incomplete attempts locally because the updated worker does not adopt their missing creation proof.
+Cleanup uses worker protocol **5** independently of turn negotiation. A worker and gateway must both support that cleanup version to use it. With negotiated turns, unrelated active jobs do not prevent cleanup. If upgrading from an earlier cleanup protocol, pause the old worker and let any in-flight operation finish first. There is no backfill of creation receipts; inspect earlier incomplete cleanup attempts locally.
 
 ### Project access
 
@@ -279,7 +328,7 @@ Use exactly one of `token` and `tokenFile`, with a distinct generated token and 
 - **Worktree or diff blocked:** check the repo is visible to the deployed UID at the exact path, the single `origin` and SSH key match, and the worktree has unstaged, permitted changes without local commits. For an undispatched `worktree-unavailable` issue, correct the setup and reapply the label if Devbot indicates no session was dispatched. Never delete the worktree or state to force a retry.
 - **Base refresh blocked:** check the selected branch and GitHub access. If the branch was rewritten, verify the new history before reapplying the label. Reapplying starts a new intake only for an issue that Devbot blocked before dispatch with this reason. Other queued jobs can still proceed.
 - **Model or agent unavailable:** use your OpenChamber worktree context to check the exact model and primary-capable agent IDs, provider availability and permissions. If the host rejects a start, Devbot does not substitute a selection or call start again. In 2.8.1 a returned session ID does not prove the prompt was dispatched; Devbot still needs a matching turn outcome. Inspect the LAN session and OpenChamber logs rather than assuming it ran.
-- **Turn timed out or waits for permission:** check the saved session locally. Devbot never approves permissions, and native forms/pages are not exposed to GitHub. Resolve or dismiss the wait locally, then request a revision when the session is idle. A timeout or interrupted dispatch can leave a local turn running; the worker will not blindly start or send it again.
+- **Turn timed out or waits for permission:** check the saved session locally. Unless you opted in to [GitHub tool approvals](#optional-tool-approvals-from-github-comments), resolve permissions in OpenChamber. Native forms and pages always stay local. A timeout or interrupted dispatch can leave a local turn running; the worker will not blindly start or send it again.
 - **Publication blocked:** inspect App permission, rulesets, availability and the PR/branch head. A missing, closed or merged PR isn't replaced, and an unexpected branch move stops publication. Use `retry` only when Devbot reports `publish-failed` and the cause is fixed.
 - **Status didn't change or a merged issue stayed open:** check gateway logs and preview availability. Status retries are bounded per transition and never block PR publication. For closure, check that **Pull request** events are enabled, use the App's **Advanced → Recent deliveries** to redeliver a missed or failed `closed` event, and verify the exact tracked PR's head, author, marker and base. The gateway retries transient closure failures independently; it does not periodically scan old PRs.
 - **Project Status didn't change:** check `project status` in gateway logs (separate from `issue status` and `merge close`). For `project-token-unavailable`, check installation approval or the mounted token file. For `no visible Project items`, check both issue membership and credential visibility. Check board write access for denied requests, and the exact field type and option spelling for `status-field-unavailable` or `status-option-unavailable`. After repairing it, use `sync-project` on the affected issue. Devbot continues with other accessible Projects and skips already-correct items on retry.
@@ -287,7 +336,7 @@ Use exactly one of `token` and `tokenFile`, with a distinct generated token and 
 
 ## Upkeep, safety and upgrades
 
-- The gateway loads TOML and secrets at startup. After an edit, use `docker compose -f deploy/compose.yaml up -d --force-recreate gateway` (include the proxy override if used). After rotating an instance token, save the new token in its panel. Run one gateway and one worker per instance ID, with one dispatched turn at a time per instance. A failed or stale config fetch pauses worker activity rather than starting work on an unverified route. Change the panel's gateway URL or instance ID only while idle; changing them does not transfer sessions.
+- The gateway loads TOML and secrets at startup. After an edit, use `docker compose -f deploy/compose.yaml up -d --force-recreate gateway` (include the proxy override if used). After rotating an instance token, save the new token in its panel. Run one gateway and one worker per instance ID. Concurrent turns require negotiation; a compatible legacy worker runs one at a time and cannot take over outstanding concurrent turns. A failed or stale config fetch pauses worker activity rather than starting work on an unverified route. Change the panel's gateway URL or instance ID only while idle; changing them does not transfer sessions.
 - Keep the same Compose project name when replacing an older deployment so it reuses `gateway-data`. If retiring a previously bundled proxy, stop and remove **only** its old container at cutover; don't delete volumes or change live TOML and secrets for the proxy change. Back up SQLite with its online backup API or a consistent snapshot including WAL. Back up the private LAN service data and worktrees as well. Pause retains local data; **uninstall deletes service data, including its worktrees**.
 - The route digest pins the declared model and agent (including omission), not the effective host settings or permissions. Changing either value pauses already tracked work under the old route, including pending publication and future replies or revisions of previously tracked PRs. Restore the original TOML values and corresponding local acceptance to continue; a different runtime is for new issues, not an in-place migration. The 2.8.1 `sessions.send` API takes only the saved session ID and prompt. OpenChamber normally reuses the session's saved selections, but it can resolve defaults for missing or unreadable selections. Devbot cannot inspect or lock the effective selection through this API. Do not switch model/agent, change their configuration, move the session, or manually edit/stage/commit while relying on Devbot for that issue. The local branch remains at its starting commit; published commits are on the remote bot branch. Resume/revise does not adopt sessions by title or recreate a missing PR.
 - **Worktrees and agent profiles are not security sandboxes.** Devbot uses the normal OpenChamber runtime with its normal privileges and configured plugins, MCP servers and tools. The VPS operator is trusted to route jobs and sees candidate contents. Same-UID code can read LAN credentials despite file permissions; protect `<service-data>`, including `bootstrap-v1.json` (mode `0600`), the journal and backups. Only connect trusted repos and maintainers and run trusted test commands. Don't expose privileged CI secrets or artifacts to bot-branch code. Additional isolation is optional. The App never force-pushes or merges.
@@ -297,11 +346,13 @@ Use exactly one of `token` and `tokenFile`, with a distinct generated token and 
 
 1. Stop starting new Devbot issues and preferably let the current turn finish. Pause the LAN extension. Back up gateway SQLite and LAN service data and worktrees. Keep the existing GitHub App, HTTPS gateway/proxy, instance token, repo mapping, Compose project/volume and installed extension identity.
 2. Keep your existing explicit `model` and `agent` unchanged to preserve the pinned route and session/worktree bindings. If the old TOML relied on the formerly implicit `devbot-builder`, set `agent = "devbot-builder"` **before** upgrading the gateway to preserve the old route.
-3. **Gateway:** delete any `validator = "node"` lines from the live TOML; the new schema rejects the removed setting. Rebuild/recreate the gateway (`docker compose -f deploy/compose.yaml up -d --build gateway`, with the existing proxy override if used). The SQLite upgrade preserves tasks, history and pending native status retries. Add **Pull request** under the existing App's **Permissions & events** and save, keeping its current repository permission grants. For Project updates, configure [Project access](#project-access); the installation owner must approve any new permission from **Installed GitHub Apps → Configure**.
-4. **LAN:** build the extension (`npm ci`, `npm run build:extension`) **in place** at its existing registered folder path, then resume it. Do not uninstall it. Gateway and extension must be upgraded together: the worker configuration no longer carries a validator setting, and mismatched versions refuse to run jobs. An older worker paired with an older gateway still requires and runs the validator. The new worker requires neither the executable nor a validator container and runs no project tests itself. Existing accepted runtime settings, routes, sessions and worktrees are preserved. Confirm the same model and agent if the panel prompts; no global OpenCode changes are needed.
+3. **Gateway:** delete any `validator = "node"` lines from the live TOML; the new schema rejects the removed setting. Rebuild/recreate the gateway (`docker compose -f deploy/compose.yaml up -d --build gateway`, with the existing proxy override if used). SQLite schema **8** preserves existing lifecycle state and turn reservations and adds durable approval policy generations, references and receipts. Previously tracked tasks without a pinned issue identity can continue normally; they do not advertise approvals. If an older active turn has no matching original route at upgrade, it stays reserved; restore its original mapping to recover it. Add **Pull request** under the existing App's **Permissions & events** and save, keeping its current repository permission grants. For Project updates, configure [Project access](#project-access); the installation owner must approve any new permission from **Installed GitHub Apps → Configure**.
+4. **LAN:** build the extension (`npm ci`, `npm run build:extension`) **in place** at its existing registered folder path, then resume it. Do not uninstall it. When upgrading from the old validator-based worker configuration, upgrade both components together; those older versions are incompatible with the current snapshot. Instances already on the current snapshot can use single-turn compatibility until both components support negotiation. The new worker requires neither the validator executable nor a validator container and runs no project tests itself. Existing accepted runtime settings, routes, sessions and worktrees are preserved. Confirm the same model and agent if the panel prompts; no global OpenCode changes are needed.
 5. **Existing PRs/issues:** the old gateway closed issues when it opened the first PR. This release does not reopen those issues, rewrite old PRs or comments, or scan historical PRs. It can handle a matching merge delivery for a PR still tracked in the retained database. Inspect older issues and redeliver a recorded merge when appropriate.
 
 Do not roll back just the extension or run an old gateway on the upgraded SQLite schema. If you need to restore a pre-upgrade backup, stop both components first and reconcile any intervening GitHub/LAN activity with the backup. Don't delete saved bindings or replace SQLite with an empty database to force progress.
+
+The v6-to-v7 upgrade can recover a completed turn after a reply or revision has replaced it, using notices for the exact turn and its original route and binding. When v6 erased the result text or changes, the worker can still learn that the exact turn completed, but the gateway cannot acknowledge a replay of the erased payload. If only a gateway-generated base or PR failure remains, the old records may not prove completion. Keep the worker paused and preserve both backups while checking the exact turn ID against the issue history and original OpenChamber session. If you still have the pre-upgrade installation, let it reconcile the saved turn under the original route before upgrading. A missing ID is not a completion receipt.
 
 ## Development and verification
 

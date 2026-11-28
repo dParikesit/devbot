@@ -1,6 +1,8 @@
 import { createHash, sign } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { KeyObject } from 'node:crypto';
+import { approvalCommentUnedited, approvalIssueIdentity, hasApprovalRepoAccess, readBackApprovalComment } from '../approval-github.ts';
+import type { ApprovalComment, ApprovalIssueIdentity } from '../approval-github.ts';
 import type { Change } from '../common.ts';
 import { baseBranch, positiveId, sha } from '../common.ts';
 import type { Repository } from './config.ts';
@@ -8,7 +10,7 @@ import type { Repository } from './config.ts';
 export type Pull = {
   number: number; open: boolean; merged: boolean; branch: string; base: string;
   headRepo: string; baseRepo: string; headRepoId: number | null; baseRepoId: number | null;
-  head: string; body: string; author: string;
+  head: string; body: string; author: string; mergedAt?: number; updatedAt?: number; closedAt?: number;
 };
 
 const issueStatuses = {
@@ -21,13 +23,22 @@ export type ProjectStatus = IssueStatus | 'done';
 const projectOptions: Record<ProjectStatus, string> = { todo: 'Ready', inProgress: 'In progress', inReview: 'In review', done: 'Done' };
 export type IssueStatusResult = 'applied' | 'superseded' | 'closed' | 'preview-unavailable';
 export type ProjectStatusResult = 'applied' | 'superseded' | 'issue-state-mismatch' | 'no-visible-items';
-type IssueResponse = { number: number; state: string; pull_request?: unknown; status?: {
+type IssueResponse = { number: number; state: string; state_reason?: string | null; updated_at?: string; closed_at?: string | null;
+  pull_request?: unknown; status?: {
   id?: number; name?: string; category?: string;
 } | null };
+export type OpenIssueClosure = { open: true; updatedAt: number; lastTransition: number | null; history: string; reason: 'reopened' | null };
+export type IssueClosure = OpenIssueClosure | { open: false; completed: boolean; event: {
+  at: number; previousHistory: string; actor: string | null; closer: { repoId: number; pull: number } | 'other' | null;
+} };
+export type DevelopmentResult = 'linked' | 'closed-unlinked' | 'superseded';
+export type CommentOptions = { current: () => boolean; legacy?: { markers: string[]; url: string } };
 
 export interface GitHub {
   permission(repo: Repository, actor: string): Promise<{ write: boolean; maintain: boolean }>;
-  issue(repo: Repository, issue: number): Promise<{ open: boolean; labels: string[] } | null>;
+  issue(repo: Repository, issue: number): Promise<{ open: boolean; labels: string[]; closedAt?: number; completed?: boolean;
+    identity?: ApprovalIssueIdentity } | null>;
+  verifyApproval?(repo: Repository, comment: ApprovalComment): Promise<boolean>;
   defaultBranch(repo: Repository): Promise<string>;
   ref(repo: Repository, branch: string): Promise<string | null>;
   isAncestor(repo: Repository, base: string, tip: string): Promise<boolean>;
@@ -38,9 +49,10 @@ export interface GitHub {
   pulls(repo: Repository, branch: string): Promise<Pull[]>;
   pull(repo: Repository, number: number): Promise<Pull | null>;
   createPull(repo: Repository, branch: string, base: string, title: string, body: string): Promise<void>;
-  ensureDevelopmentLink(repo: Repository, issue: number, pull: Pull, current: () => boolean): Promise<void>;
-  comment(repo: Repository, issue: number, marker: string, message: string, since: number): Promise<void>;
-  closeIssue(repo: Repository, issue: number): Promise<void>;
+  ensureDevelopmentLink(repo: Repository, issue: number, pull: Pull, current: () => boolean): Promise<DevelopmentResult>;
+  comment(repo: Repository, issue: number, marker: string, message: string, since: number, options: CommentOptions): Promise<void>;
+  issueClosure(repo: Repository, issue: number): Promise<IssueClosure>;
+  closeIssue(repo: Repository, issue: number, before: OpenIssueClosure, current: () => boolean, recordAttempt: () => boolean): Promise<boolean>;
   setIssueStatus(repo: Repository, issue: number, status: IssueStatus, current: () => boolean): Promise<IssueStatusResult>;
   setProjectStatus(repo: Repository, issue: number, status: ProjectStatus, current: () => boolean): Promise<ProjectStatusResult>;
 }
@@ -75,7 +87,7 @@ const linkedProjectsQuery = `query($owner:String!,$repo:String!,$issue:Int!,$aft
 }`;
 // Read the actual closing-reference edge (manual or keyword), not a timeline cross-reference.
 const linkedIssueFields = `id number repository { databaseId }
-  closedByPullRequestsReferences(first:100) { nodes { id } pageInfo { hasNextPage } }`;
+  closedByPullRequestsReferences(first:100,includeClosedPrs:true) { nodes { id } pageInfo { hasNextPage } }`;
 type LinkedIssue = { id: string; number: number; repository: { databaseId: number };
   closedByPullRequestsReferences: { nodes: { id: string }[]; pageInfo: { hasNextPage: boolean } } };
 type ProjectItem = {
@@ -84,6 +96,33 @@ type ProjectItem = {
 };
 type ProjectPage = { repository?: { databaseId: number; issue?: { number: number; state: string; stateReason: string | null;
   projectItems?: { nodes: (ProjectItem | null)[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } } } } };
+type ClosureEvent = { id: string; __typename: string; createdAt: string; actor?: { login: string } | null;
+  closer?: { __typename: string; number?: number; repository?: { databaseId: number } } | null };
+type ClosurePage = { repository?: { databaseId: number; issue?: {
+  id: string; number: number; state: string; stateReason: string | null; updatedAt: string;
+  timelineItems: { totalCount: number; nodes: ClosureEvent[];
+    pageInfo: { hasNextPage: boolean; endCursor: string | null } };
+} } };
+const closureQuery = `query($owner:String!,$name:String!,$issue:Int!,$after:String) {
+  repository(owner:$owner,name:$name) { databaseId issue(number:$issue) {
+    id number state stateReason(enableDuplicate:true) updatedAt
+    timelineItems(first:100,after:$after,itemTypes:[CLOSED_EVENT,REOPENED_EVENT]) {
+      totalCount pageInfo { hasNextPage endCursor } nodes {
+        __typename
+        ... on ClosedEvent { id createdAt actor { login }
+          closer { __typename ... on PullRequest { number repository { databaseId } } } }
+        ... on ReopenedEvent { id createdAt }
+      }
+    }
+  } }
+}`;
+
+const approvalCommentQuery = `query($id:ID!) {
+  node(id:$id) { __typename ... on IssueComment {
+    id body lastEditedAt includesCreatedEdit
+    issue { id number state repository { nameWithOwner } }
+  } }
+}`;
 
 export function appJwt(appId: number, key: KeyObject, now = Date.now()): string {
   const encode = (x: unknown) => Buffer.from(JSON.stringify(x)).toString('base64url');
@@ -98,7 +137,8 @@ const blobSha = (encoded: string) => {
 };
 
 type PullResponse = {
-  number: number; state: string; merged?: boolean; merged_at?: string | null;
+  number: number; state: string; merged?: boolean; merged_at?: string | null; updated_at?: string;
+  closed_at?: string | null;
   body: string | null; user?: { login?: string };
   head: { ref: string; repo: { id: number; full_name: string } | null; sha: string };
   base: { ref: string; repo: { id: number; full_name: string } | null };
@@ -107,8 +147,11 @@ type PullResponse = {
 function normalizePull(p: PullResponse): Pull {
   if (p.state !== 'open' && p.state !== 'closed') throw new GitHubError(502);
   const dated = typeof p.merged_at === 'string' && Number.isFinite(Date.parse(p.merged_at));
+  const updatedAt = Date.parse(p.updated_at ?? '');
+  const closedAt = Date.parse(p.closed_at ?? '');
   if ((p.merged !== undefined && typeof p.merged !== 'boolean') || (p.merged_at != null && !dated)
     || (p.merged !== undefined && p.merged_at !== undefined && p.merged !== dated)
+    || (p.state === 'open' && (p.merged || dated))
     || (p.state === 'closed' && p.merged === undefined && p.merged_at === undefined)) throw new GitHubError(502);
   return {
     number: positiveId.parse(p.number), open: p.state === 'open',
@@ -118,6 +161,9 @@ function normalizePull(p: PullResponse): Pull {
     headRepoId: p.head.repo ? positiveId.parse(p.head.repo.id) : null,
     baseRepoId: p.base.repo ? positiveId.parse(p.base.repo.id) : null,
     body: p.body ?? '', author: p.user?.login?.toLowerCase() ?? '',
+    ...(dated ? { mergedAt: Date.parse(p.merged_at!) } : {}),
+    ...(Number.isFinite(updatedAt) ? { updatedAt } : {}),
+    ...(Number.isFinite(closedAt) ? { closedAt } : {}),
   };
 }
 
@@ -132,12 +178,13 @@ export class GitHubApp implements GitHub {
     private readonly readProjectToken = (file: string) => readFileSync(file, 'utf8'),
   ) {}
 
-  private async request<T>(path: string, token: string, method = 'GET', data?: unknown, missing = false): Promise<T> {
+  private async request<T>(path: string, token: string, method = 'GET', data?: unknown, missing = false, nextGlobalId = false): Promise<T> {
     const response = await this.send(`https://api.github.com${path}`, {
       method, redirect: 'error', signal: AbortSignal.timeout(12_000),
       headers: {
         authorization: `Bearer ${token}`, 'user-agent': 'devbot/0.1',
         accept: 'application/vnd.github+json', 'x-github-api-version': '2026-03-10',
+        ...(nextGlobalId ? { 'x-github-next-global-id': '1' } : {}),
         ...(data !== undefined ? { 'content-type': 'application/json' } : {}),
       },
       ...(data !== undefined ? { body: JSON.stringify(data) } : {}),
@@ -200,8 +247,33 @@ export class GitHubApp implements GitHub {
     const i = await this.repo<(IssueResponse & { labels: { name: string }[] }) | null>(
       repo, `/issues/${issue}`, 'GET', undefined, true,
     );
-    return i && i.number === issue && !i.pull_request && (i.state === 'open' || i.state === 'closed')
-      ? { open: i.state === 'open', labels: i.labels.map((l) => l.name) } : null;
+    if (!i || i.number !== issue || i.pull_request || !['open', 'closed'].includes(i.state)) return null;
+    const closedAt = Date.parse(i.closed_at ?? '');
+    const identity = approvalIssueIdentity.safeParse(i);
+    return { open: i.state === 'open', labels: i.labels.map((l) => l.name),
+      ...(Number.isFinite(closedAt) ? { closedAt } : {}),
+      ...(typeof i.state_reason === 'string' ? { completed: i.state_reason === 'completed' } : {}),
+      ...(identity.success ? { identity: identity.data } : {}),
+    };
+  }
+
+  async verifyApproval(repo: Repository, comment: ApprovalComment): Promise<boolean> {
+    const rest = await this.repo<unknown>(repo, `/issues/comments/${comment.commentId}`, 'GET', undefined, true);
+    const login = readBackApprovalComment(comment, rest);
+    if (!login) return false;
+    const access = await this.repo<unknown>(repo, `/collaborators/${encodeURIComponent(login)}/permission`, 'GET', undefined, true);
+    if (!hasApprovalRepoAccess(comment, access)) return false;
+    try {
+      const graph = await this.request<GraphResult<{ node?: unknown }>>('/graphql', await this.token(repo), 'POST',
+        { query: approvalCommentQuery, variables: { id: comment.nodeId } }, false,
+        comment.nodeId.startsWith('IC_') && comment.issueNodeId.startsWith('I_'));
+      const error = graphError(graph);
+      if (error) throw error;
+      return approvalCommentUnedited(comment, graph.data?.node);
+    } catch (error) {
+      if (error instanceof GitHubError && error.status === 401) this.tokens.delete(repo.id);
+      throw error;
+    }
   }
 
   async defaultBranch(repo: Repository): Promise<string> {
@@ -297,7 +369,7 @@ export class GitHubApp implements GitHub {
   async createPull(repo: Repository, branch: string, base: string, title: string, body: string) {
     await this.repo(repo, '/pulls', 'POST', { head: branch, base, title, body, maintainer_can_modify: false });
   }
-  async ensureDevelopmentLink(repo: Repository, issue: number, pull: Pull, current: () => boolean) {
+  async ensureDevelopmentLink(repo: Repository, issue: number, pull: Pull, current: () => boolean): Promise<DevelopmentResult> {
     const token = await this.token(repo);
     const graph = async <T>(query: string, variables: object) => {
       const r = await this.request<GraphResult<T>>('/graphql', token, 'POST', { query, variables });
@@ -324,37 +396,147 @@ export class GitHubApp implements GitHub {
         } }`, { owner, name, issue, pull: pull.number });
       const r = data?.repository, pr = r?.pullRequest;
       if (r?.databaseId !== repo.id || pr?.number !== pull.number || typeof pr.id !== 'string' || !pr.id
-        || pr.state !== 'OPEN' || pr.headRefOid !== pull.head || pr.baseRefName !== pull.base) throw new GitHubError(409);
-      if (linked(r.issue, pr.id) || !current()) return;
+        || pr.state !== (pull.open ? 'OPEN' : pull.merged ? 'MERGED' : 'CLOSED')
+        || pr.headRefOid !== pull.head || pr.baseRefName !== pull.base) throw new GitHubError(409);
+      if (linked(r.issue, pr.id)) return 'linked';
+      if (!current()) return 'superseded';
+      if (!pull.open) return 'closed-unlinked';
       const result = await graph<{ addCloseIssueReferences: { issue: LinkedIssue } }>(
         `mutation($input:AddCloseIssueReferencesInput!) { addCloseIssueReferences(input:$input) { issue { ${linkedIssueFields} } } }`,
         { input: { issueId: r.issue.id, pullRequestIds: [pr.id] } });
       const after = result?.addCloseIssueReferences?.issue;
       if (after?.id !== r.issue.id || !linked(after, pr.id)) throw new GitHubError(502);
+      return 'linked';
     } catch (error) {
       if (error instanceof GitHubError && error.status === 401) this.tokens.delete(repo.id);
       throw error;
     }
   }
-  async comment(repo: Repository, issue: number, marker: string, message: string, since: number) {
-    const route = `/issues/${issue}/comments`;
+  async comment(repo: Repository, issue: number, marker: string, message: string, since: number, options: CommentOptions) {
+    const route = `/repos/${repo.name}/issues/${issue}/comments`;
     const date = new Date(Math.max(0, since - 60_000)).toISOString();
-    for (let page = 1; page <= 10; page++) {
-      const previous = await this.repo<{ body: string; user?: { login: string } }[]>(
-        repo, `${route}?per_page=100&page=${page}&since=${encodeURIComponent(date)}`,
-      );
-      if (previous.some((c) => c.user?.login.toLowerCase() === this.botLogin && c.body.endsWith(`\n${marker}`))) return;
-      if (previous.length < 100) {
-        await this.repo(repo, route, 'POST', { body: `${message}\n\n${marker}` });
-        return;
+    const token = await this.token(repo);
+    try {
+      for (let page = 1; page <= 10 && options.current(); page++) {
+        const previous = await this.request<{ body: string; user?: { login: string } }[]>(
+          `${route}?per_page=100&page=${page}&since=${encodeURIComponent(date)}`, token,
+        );
+        if (previous.some((c) => c.user?.login.toLowerCase() === this.botLogin
+          && (c.body.endsWith(`\n${marker}`) || (options.legacy?.markers.some((old) => c.body.endsWith(`\n${old}`))
+            && c.body.split(/\r?\n/).some((line) => line === `Devbot opened a pull request: ${options.legacy!.url}`
+              || line === `Devbot updated the existing pull request: ${options.legacy!.url}`))))) return;
+        if (previous.length < 100) {
+          if (options.current()) await this.request(route, token, 'POST', { body: `${message}\n\n${marker}` });
+          return;
+        }
       }
+      // Do not create duplicates if the prior-write search could not complete.
+      if (options.current()) throw new GitHubError(409);
+    } catch (error) {
+      if (error instanceof GitHubError && error.status === 401) this.tokens.delete(repo.id);
+      throw error;
     }
-    // Do not create duplicates if the prior-write search could not complete.
+  }
+  async issueClosure(repo: Repository, issue: number): Promise<IssueClosure> {
+    const [owner, name] = repo.name.split('/');
+    const token = await this.token(repo);
+    const events = new Set<string>();
+    const digest = createHash('sha256');
+    const cursors = new Set<string>();
+    let after: string | null = null;
+    let snapshot: string | undefined;
+    let last: { node: ClosureEvent; at: number; previousHistory: string } | undefined;
+    try {
+      for (let page = 0; page < 10; page++) {
+        const result: GraphResult<ClosurePage> = await this.request('/graphql', token, 'POST', {
+          query: closureQuery, variables: { owner, name, issue, after },
+        });
+        const error = graphError(result);
+        if (error) throw error;
+        const r = result.data?.repository, i = r?.issue, timeline = i?.timelineItems;
+        const updatedAt = Date.parse(i?.updatedAt ?? '');
+        if (r?.databaseId !== repo.id || i?.number !== issue || typeof i.id !== 'string' || !i.id
+          || !['OPEN', 'CLOSED'].includes(i.state) || !Number.isFinite(updatedAt)
+          || !timeline || !Number.isSafeInteger(timeline.totalCount) || timeline.totalCount < 0
+          || !Array.isArray(timeline.nodes) || typeof timeline.pageInfo?.hasNextPage !== 'boolean') throw new GitHubError(502);
+        const identity = JSON.stringify([i.id, i.state, i.stateReason, updatedAt, timeline.totalCount]);
+        if (snapshot !== undefined && identity !== snapshot) throw new GitHubError(409);
+        snapshot = identity;
+        for (const node of timeline.nodes) {
+          const at = Date.parse(node?.createdAt ?? '');
+          if (!node || typeof node.id !== 'string' || !node.id || events.has(node.id)
+            || !['ClosedEvent', 'ReopenedEvent'].includes(node.__typename) || !Number.isFinite(at)
+            || at > updatedAt || (last && at < last.at)) throw new GitHubError(502);
+          events.add(node.id);
+          last = { node, at, previousHistory: node.__typename === 'ClosedEvent' ? digest.copy().digest('hex') : '' };
+          digest.update(JSON.stringify([node.id, node.__typename, at]));
+        }
+        if (!timeline.pageInfo.hasNextPage) {
+          const open = i.state === 'OPEN';
+          if (events.size !== timeline.totalCount || open !== (last?.node.__typename !== 'ClosedEvent')) throw new GitHubError(409);
+          if (open && (i.stateReason !== null && (i.stateReason !== 'REOPENED' || !last))) throw new GitHubError(409);
+          if (open) return { open, updatedAt, lastTransition: last?.at ?? null, history: digest.digest('hex'),
+            reason: last ? 'reopened' : null };
+          const { node, at, previousHistory } = last!;
+          const closer = node.closer;
+          if (closer?.__typename === 'PullRequest'
+            && (!positiveId.safeParse(closer.number).success || !positiveId.safeParse(closer.repository?.databaseId).success)) throw new GitHubError(502);
+          if (node.closer === undefined || node.actor === undefined) throw new GitHubError(502);
+          return { open, completed: i.stateReason === 'COMPLETED', event: { at, previousHistory,
+            actor: node.actor?.login?.toLowerCase() ?? null,
+            closer: closer?.__typename === 'PullRequest' ? { repoId: closer.repository!.databaseId, pull: closer.number! }
+              : closer === null ? null : 'other' } };
+        }
+        after = timeline.pageInfo.endCursor;
+        if (!after || cursors.has(after) || events.size >= timeline.totalCount) throw new GitHubError(409);
+        cursors.add(after);
+      }
+    } catch (error) {
+      if (error instanceof GitHubError && error.status === 401) this.tokens.delete(repo.id);
+      throw error;
+    }
+    throw new GitHubError(409); // Cannot establish complete history within the page budget.
+  }
+
+  // For a previously reopened issue, cross-check the independent REST event
+  // stream so a fresh "reopened" reason cannot be mistaken for an older one.
+  private async lastIssueReopen(path: string, token: string) {
+    const seen = new Set<number>();
+    let last: { event: string; at: number; id: number } | undefined;
+    for (let page = 1; page <= 10; page++) {
+      const rows = await this.request<{ id: number; event: string; created_at: string }[]>(`${path}/events?per_page=100&page=${page}`, token);
+      if (!Array.isArray(rows)) throw new GitHubError(502);
+      for (const row of rows) {
+        if (row.event !== 'closed' && row.event !== 'reopened') continue;
+        const at = Date.parse(row.created_at);
+        if (!Number.isFinite(at) || !positiveId.safeParse(row.id).success || seen.has(row.id)) throw new GitHubError(409);
+        seen.add(row.id);
+        if (!last || at > last.at || (at === last.at && row.id > last.id)) last = { event: row.event, at, id: row.id };
+      }
+      if (rows.length < 100) return last?.event === 'reopened' ? last.at : null;
+    }
     throw new GitHubError(409);
   }
-  async closeIssue(repo: Repository, issue: number) {
-    const result = await this.repo<IssueResponse>(repo, `/issues/${issue}`, 'PATCH', { state: 'closed', state_reason: 'completed' });
-    if (result?.number !== issue || result.pull_request || result.state !== 'closed') throw new GitHubError(502);
+
+  async closeIssue(repo: Repository, issue: number, snapshot: OpenIssueClosure, current: () => boolean, recordAttempt: () => boolean) {
+    const path = `/repos/${repo.name}/issues/${issue}`;
+    const token = await this.token(repo);
+    try {
+      if (!current()) return false;
+      if (snapshot.reason === 'reopened' && await this.lastIssueReopen(path, token) !== snapshot.lastTransition) throw new GitHubError(409);
+      if (!current()) return false;
+      const before = await this.request<IssueResponse>(path, token);
+      if (before?.number !== issue || before.pull_request || before.state !== 'open'
+        || before.state_reason !== snapshot.reason || Date.parse(before.updated_at ?? '') !== snapshot.updatedAt) throw new GitHubError(409);
+      if (!current() || !recordAttempt()) return false;
+      const result = await this.request<IssueResponse>(path, token, 'PATCH', { state: 'closed', state_reason: 'completed' });
+      if (result?.number !== issue || result.pull_request || result.state !== 'closed'
+        || result.state_reason !== 'completed') throw new GitHubError(502);
+      return true;
+    } catch (error) {
+      if (error instanceof GitHubError && error.status === 401) this.tokens.delete(repo.id);
+      throw error;
+    }
   }
 
   async setIssueStatus(repo: Repository, issue: number, status: IssueStatus, current: () => boolean): Promise<IssueStatusResult> {
@@ -430,7 +612,10 @@ export class GitHubApp implements GitHub {
           failure ??= new ProjectStatusError('status-field-unavailable', project.number);
           continue;
         }
-        const option = field.options.find((o) => o?.name === projectOptions[status]);
+        const label = projectOptions[status];
+        const exact = field.options.find((o) => o?.name === label);
+        const folded = exact ? [] : field.options.filter((o) => typeof o?.name === 'string' && o.name.toLowerCase() === label.toLowerCase());
+        const option = exact ?? (folded.length === 1 ? folded[0] : undefined);
         if (!option?.id) { failure ??= new ProjectStatusError('status-option-unavailable', project.number); continue; }
         if (item.fieldValueByName?.optionId === option.id) continue;
         try {

@@ -36,6 +36,19 @@ git diff --check
 - The [published service schema](https://github.com/openchamber/openchamber/blob/v2.8.1/packages/sdk/src/service-host-schemas.ts#L39-L53) accepts optional `model` and `agent` for start but only session ID and prompt for send. The [server callback](https://github.com/openchamber/openchamber/blob/v2.8.1/packages/web/server/lib/guests/service-host-api.ts#L110-L147) returns only ID and directory for start, dropping `promptDispatched`, `model` and `agent` from the internal result. It also does not return the internal dispatch state for send.
 - In the [released session implementation](https://github.com/openchamber/openchamber/blob/v2.8.1/packages/web/server/lib/openchamber-sessions/routes.ts#L764-L899), OpenChamber checks a supplied agent ID and primary mode when its catalog is available, checks a supplied model against the available catalog, and otherwise passes explicit choices to OpenCode. It fills omissions from its existing defaults, or from saved selections on send when readable. Omitted models can resolve to [Auto routing](https://github.com/openchamber/openchamber/blob/v2.8.1/packages/web/server/lib/openchamber-sessions/routes.ts#L918-L937), which can also replace the agent; Devbot requires a concrete model and does not call Auto. The guest API has no way to preflight the catalog, attest effective selection/configuration or require existing saved selections on send. No Devbot fallback or retry substitutes a selector.
 
+## Optional GitHub tool approvals
+
+```sh
+node --experimental-transform-types --disable-warning=ExperimentalWarning --test \
+  test/approval.test.ts test/worker-approval.test.ts test/github-approvals.test.ts
+npm run check:extension
+npm run build:extension -- --github-approvals
+node dist/openchamber-check.mjs dist/extension-github-approvals
+node scripts/smoke-extension.mjs --github-approvals
+```
+
+The integration fixture uses the LAN turn runner and SDK 2.8.1 client, a real loopback HTTP gateway with durable SQLite state, signed fixture webhooks, and simulated GitHub and OpenChamber endpoints. It checks the original issue notice, allow-once and deny, authenticated identity and fresh read-backs, revoked and expired references, local races, receipt loss, restart, and independent waiting reservations. The fixture's native request ID and callback content do not appear in any worker-to-gateway body or GitHub traffic. Both packaged artifacts run the loopback/TLS smoke checks, including rejection of forged callback credentials. No installed host grant, live permission request, GitHub comment, or deployment was used.
+
 ## Gateway-only Compose
 
 Validation used a temporary checkout layout containing only `deploy/compose.yaml`, the tracked TOML sample copied to `deploy/gateway.toml`, and dummy text files at the two secret paths. The environment file was `/dev/null`; no live `.env`, TOML or secrets were read. No containers were started.

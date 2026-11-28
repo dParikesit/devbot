@@ -14,6 +14,7 @@ import { Engine } from '../src/gateway/engine.ts';
 import { gatewayServer } from '../src/gateway/http.ts';
 import { Store } from '../src/gateway/store.ts';
 import { takeEvent } from '../src/gateway/webhook.ts';
+import { turnProtocolHeader } from '../src/turn-protocol.ts';
 import { FileJournal, RemoteGateway, Runner, SessionBindings } from '../src/worker/runner.ts';
 import { config, configToml, FakeGitHub, initialChanges, repo, rootSha, scope, temp, workerSecret } from './fixtures.ts';
 
@@ -123,10 +124,15 @@ test('TOML rejects weak/duplicate secrets, identity mismatch, unsafe mappings an
   });
 });
 
+const oldMergeTable = `DROP TABLE merge_checks;
+  CREATE TABLE merge_checks (task_key TEXT PRIMARY KEY, head TEXT NOT NULL, due INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0, verified INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0);
+  CREATE INDEX merge_checks_due ON merge_checks(done,due);`;
+
 test('v2 migration preserves native status retries and queues only unfinished transitions for Projects', (t) => {
   const database = path.join(temp('v2-status', t), 'gateway.sqlite');
   let store = new Store(database);
-  store.db.exec(`DROP TABLE status_writes; DROP TABLE cleanup_intents;
+  store.db.exec(`${oldMergeTable} DROP TABLE status_writes; DROP TABLE cleanup_intents;
     CREATE TABLE issue_status (task_key TEXT PRIMARY KEY, generation TEXT, status TEXT, due INTEGER, attempts INTEGER, done INTEGER);
     INSERT INTO issue_status VALUES ('a','turn:todo','todo',100,4,0),('b','turn:review','inReview',50,2,1);
     PRAGMA user_version=2;`);
@@ -143,10 +149,11 @@ test('v2 migration preserves native status retries and queues only unfinished tr
 test('v3 migration retains exhausted Project intents and pending merge verification', (t) => {
   const db = path.join(temp('v3-status', t), 'gateway.sqlite');
   let store = new Store(db);
-  store.db.exec(`DROP TABLE cleanup_intents; ALTER TABLE status_writes DROP COLUMN request;
+  store.db.exec(`${oldMergeTable} DROP TABLE cleanup_intents; ALTER TABLE status_writes DROP COLUMN request;
     INSERT INTO status_writes VALUES ('a','issue','turn:review','inReview',42,0,1),
       ('a','project','turn:review','inReview',100,8,1);
-    INSERT INTO merge_checks VALUES ('b','${rootSha}',100,3,1,0);
+    INSERT INTO tasks VALUES ('b','orion/rocket',100,'published',0,0,'{}');
+    INSERT INTO merge_checks VALUES ('b','${rootSha}',100,3,1,0),('orphan','${rootSha}',100,3,1,0);
     PRAGMA user_version=3`);
   store.close();
   store = new Store(db);
@@ -158,7 +165,46 @@ test('v3 migration retains exhausted Project intents and pending merge verificat
     { target: 'project', request: 'recovery-command', due: 102, attempts: 0, done: 0 },
   ]);
   assert.deepEqual({ ...store.db.prepare('SELECT * FROM merge_checks').get() },
-    { task_key: 'b', head: rootSha, due: 100, attempts: 3, verified: 1, done: 0 });
+    { task_key: 'b', pull: 100, head: rootSha, due: 100, attempts: 3, verified: 1, done: 0, prior_head: null,
+      close_history: null, recovery: null, merged_at: null, close_sent: 0 });
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM merge_checks').get()?.n, 1);
+});
+
+test('v4 migration pins a pending merge and removes redundant URLs from queued publication notices', (t) => {
+  const db = path.join(temp('v4-lifecycle', t), 'gateway.sqlite');
+  let store = new Store(db);
+  store.db.exec(`${oldMergeTable}
+    INSERT INTO tasks VALUES ('a','orion/rocket',100,'published',0,0,'{"head":"${rootSha}"}');
+    INSERT INTO merge_checks VALUES ('a','${rootSha}',100,2,1,0);
+    INSERT INTO outbox(id,task_key,content,created,due) VALUES
+      ('turn:published','a','Devbot opened a pull request: https://github.com/orion/rocket/pull/100',0,0),
+      ('turn:question','a','Question for the user',0,0);
+    PRAGMA user_version=4`);
+  store.close();
+  store = new Store(db);
+  t.after(() => store.close());
+  assert.deepEqual({ ...store.db.prepare('SELECT pull,prior_head,close_history,recovery,merged_at FROM merge_checks').get() },
+    { pull: 100, prior_head: rootSha, close_history: null, recovery: null, merged_at: null });
+  const notices = store.db.prepare('SELECT id,content FROM outbox ORDER BY rowid').all();
+  assert.doesNotMatch(String(notices[0].content), /https:\/\/github.com/);
+  assert.equal(notices[1].content, 'Question for the user');
+  assert.deepEqual(store.legacyPullNotices('a'), [{ id: 'turn:published', created: 0 }]);
+});
+
+test('v5 migration retains pending merge history without treating it as proof a PATCH was sent', (t) => {
+  const db = path.join(temp('v5-lifecycle', t), 'gateway.sqlite');
+  let store = new Store(db);
+  store.db.exec(`ALTER TABLE merge_checks DROP COLUMN recovery;
+    ALTER TABLE merge_checks DROP COLUMN merged_at;
+    ALTER TABLE merge_checks DROP COLUMN close_sent;
+    INSERT INTO merge_checks(task_key,pull,head,due,attempts,verified,prior_head,close_history)
+      VALUES ('a',100,'${rootSha}',100,4,1,'${rootSha}','old-history');
+    PRAGMA user_version=5;`);
+  store.close();
+  store = new Store(db);
+  t.after(() => store.close());
+  assert.deepEqual({ ...store.db.prepare('SELECT attempts,close_history,close_sent,merged_at FROM merge_checks').get() },
+    { attempts: 4, close_history: 'old-history', close_sent: 0, merged_at: null });
 });
 
 const signedSecret = 'synthetic-only-webhook-secret';
@@ -277,7 +323,7 @@ test('reassignment/removal pauses pinned running and queued intake; restoring ro
     store.db.prepare(`SELECT ${table === 'outbox' ? 'id,task_key,content,created,due,attempts,done' : '*'} FROM ${table} ORDER BY rowid`).all());
   store.close();
   store = new Store(database);
-  assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 4);
+  assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 8);
   assert.deepEqual(['tasks', 'inbox', 'outbox', 'deliveries'].map((table) =>
     store.db.prepare(`SELECT ${table === 'outbox' ? 'id,task_key,content,created,due,attempts,done' : '*'} FROM ${table} ORDER BY rowid`).all()), history);
   for (const changedRuntime of [two.replace('agent = "devbot-builder"\n', ''), two.replace('test/model', 'test/replacement')]) {
@@ -357,10 +403,15 @@ test('LAN refresh fails closed on outage/stale snapshot; real scoped routes resu
   const bindings = new SessionBindings(dir, bootstrap);
   let offline = false;
   let calls = 0;
+  const legacyFetch: typeof fetch = (input, init) => {
+    const headers = new Headers(init?.headers);
+    headers.delete(turnProtocolHeader);
+    return fetch(String(input).replace(scope.gateway, at), { ...init, headers });
+  };
   const gateway = new RemoteGateway(bootstrap, bindings, (input, init) => {
     calls++;
     assert.equal(init?.redirect, 'error');
-    return offline ? Promise.reject(Error('offline')) : fetch(String(input).replace(scope.gateway, at), init);
+    return offline ? Promise.reject(Error('offline')) : legacyFetch(input, init);
   });
   const worktree = '/lan/worktree';
   let starts = 0;
@@ -405,7 +456,7 @@ test('LAN refresh fails closed on outage/stale snapshot; real scoped routes resu
   assert.equal(changedScope.matches(offered, session, worktree), false);
   const hostile = new RemoteGateway(bootstrap, bindings, async (input, init) => String(input).endsWith('/next')
     ? Response.json({ job: { ...offered, session: 'ses_unowned' } })
-    : fetch(String(input).replace(scope.gateway, at), init));
+    : legacyFetch(input, init));
   await hostile.refresh();
   await assert.rejects(hostile.next(), /local-session-binding-unavailable/);
   await new Runner(journal, gateway, host, work, current).tick();
