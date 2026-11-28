@@ -1,0 +1,16 @@
+#!/bin/sh
+# Example for a trusted prebuilt Linux image that has GNU timeout, Node/npm and
+# any required dependencies mounted or baked in by the operator. No npm install.
+set -eu
+[ "$#" -eq 2 ]
+image=$1
+snapshot=$2
+exec /usr/bin/docker run --rm --pull=never \
+  --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  --memory=512m --cpus=1 --pids-limit=96 \
+  --user="$(id -u):$(id -g)" \
+  --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777 \
+  --tmpfs /workspace:rw,nosuid,nodev,size=128m,mode=1777 \
+  --mount "type=bind,src=$snapshot,dst=/snapshot,readonly" \
+  --workdir /workspace --env HOME=/tmp --env CI=true --entrypoint /usr/bin/timeout \
+  "$image" -k 10s 140s /bin/sh -ceu 'cp -R /snapshot/. /workspace/; npm test'

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agents": {
+    "devbot-builder": {
+      "mode": "primary",
+      "description": "Devbot edits its issue worktree; the worker independently validates and publishes.",
+      "steps": 32,
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "edit", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "**/.env*", "effect": "deny" },
+        { "action": "read", "resource": ".env*", "effect": "deny" },
+        { "action": "edit", "resource": ".git*", "effect": "deny" },
+        { "action": "edit", "resource": ".opencode/**", "effect": "deny" },
+        { "action": "edit", "resource": "opencode.json*", "effect": "deny" }
+      ]
+    }
+  }
+}

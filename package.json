@@ -1,0 +1,25 @@
+{
+  "name": "devbot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-transform-types --disable-warning=ExperimentalWarning --test test/*.test.ts",
+    "build": "npm run build:gateway && npm run build:extension",
+    "build:gateway": "esbuild src/gateway/main.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist/gateway.mjs",
+    "build:extension": "node scripts/build-extension.mjs",
+    "check:extension": "esbuild node_modules/@openchamber/sdk/scripts/check-guest.ts --bundle --platform=node --target=node24 --format=esm --outfile=dist/openchamber-check.mjs && node dist/openchamber-check.mjs dist/extension && node scripts/smoke-extension.mjs",
+    "start": "node dist/gateway.mjs"
+  },
+  "dependencies": {
+    "@openchamber/sdk": "2.8.1",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "24.13.2",
+    "esbuild": "0.28.0",
+    "typescript": "6.0.3"
+  }
+}

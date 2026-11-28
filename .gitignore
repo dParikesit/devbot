@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.test-tmp/
+.npm-cache/
+.env
+deploy/.env
+deploy/secrets/
+deploy/gateway.json
+*.sqlite
+*.sqlite-*

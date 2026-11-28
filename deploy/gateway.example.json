@@ -1,0 +1,13 @@
+{
+  "appId": 123456,
+  "botLogin": "my-devbot[bot]",
+  "repositories": [
+    {
+      "name": "example-org/example-repo",
+      "id": 123456789,
+      "installation": 12345678,
+      "label": "devbot",
+      "actors": ["maintainer-example"]
+    }
+  ]
+}

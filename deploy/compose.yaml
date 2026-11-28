@@ -1,0 +1,48 @@
+services:
+  gateway:
+    build:
+      context: ..
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 256m
+    environment:
+      HOST: 0.0.0.0
+      DEVBOT_DB: /state/gateway.sqlite
+      DEVBOT_GATEWAY_CONFIG: /etc/devbot/gateway.json
+      DEVBOT_GITHUB_PRIVATE_KEY_FILE: /run/secrets/app_private_key
+      DEVBOT_WEBHOOK_SECRET_FILE: /run/secrets/webhook_secret
+      DEVBOT_WORKER_TOKEN_FILE: /run/secrets/worker_token
+    volumes:
+      - gateway-data:/state
+      - ./gateway.json:/etc/devbot/gateway.json:ro
+    secrets: [app_private_key, webhook_secret, worker_token]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  caddy:
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    environment:
+      DEVBOT_DOMAIN: ${DEVBOT_DOMAIN:?set a public DNS hostname in deploy/.env}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [gateway]
+secrets:
+  app_private_key:
+    file: ./secrets/app-private-key.pem
+  webhook_secret:
+    file: ./secrets/webhook-secret
+  worker_token:
+    file: ./secrets/worker-token
+volumes:
+  gateway-data:
+  caddy-data:
+  caddy-config:

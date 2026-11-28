@@ -1,0 +1,12 @@
+{$DEVBOT_DOMAIN} {
+	@devbot path /github/webhook /worker/next /worker/report /healthz
+	handle @devbot {
+		request_body {
+			max_size 3MB
+		}
+		reverse_proxy gateway:8080
+	}
+	handle {
+		respond 404
+	}
+}

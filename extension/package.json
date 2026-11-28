@@ -1,0 +1,24 @@
+{
+  "name": "devbot-openchamber",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": { "openchamber": ">=2.8.1" },
+    "contributes": {
+      "panel": { "id": "devbot", "name": "Devbot", "icon": "robot-2" },
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "keepRunning": true,
+        "permissions": { "exec": ["git", "ssh"] }
+      },
+      "sessionControl": { "content": true },
+      "sessionEvents": {
+        "events": ["session-created", "session-archived", "session-deleted", "turn-failed", "permission-asked"],
+        "content": true
+      }
+    }
+  }
+}

@@ -1,0 +1,53 @@
+import { createServer } from 'node:http';
+import { MAX_REPORT, MAX_WEBHOOK, HttpError, body, json, parseJson, reportSchema, sameSecret } from '../common.ts';
+import type { Engine } from './engine.ts';
+import { takeEvent, verifyWebhook } from './webhook.ts';
+
+export function gatewayServer(engine: Engine, webhookSecret: string, workerSecret: string) {
+  let pending = 0;
+  const server = createServer({ headersTimeout: 5_000, requestTimeout: 12_000, maxHeaderSize: 8_192 }, (req, res) => {
+    if (pending >= 40) { json(res, 503, { error: 'busy' }); return; }
+    pending++;
+    void (async () => {
+      const path = req.url;
+      if (path === '/healthz' && req.method === 'GET') return json(res, 200, { ok: true });
+      if (path === '/github/webhook' && req.method === 'POST') {
+        const signature = req.headers['x-hub-signature-256'];
+        const delivery = req.headers['x-github-delivery'];
+        const event = req.headers['x-github-event'];
+        if (typeof signature !== 'string' || !/^sha256=[0-9a-f]{64}$/.test(signature)) throw new HttpError(401, 'bad-signature');
+        const raw = await body(req, MAX_WEBHOOK);
+        if (!verifyWebhook(raw, signature, webhookSecret)) throw new HttpError(401, 'bad-signature');
+        if (typeof delivery !== 'string' || !/^[a-zA-Z0-9-]{1,100}$/.test(delivery) || typeof event !== 'string') {
+          throw new HttpError(400, 'missing-webhook-headers');
+        }
+        const intake = takeEvent(event, parseJson(raw), engine.config, delivery);
+        const result = engine.store.accept(delivery, intake, Date.now());
+        if (result === 'full') throw new HttpError(503, 'inbox-full');
+        return json(res, 202, { status: intake ? result : 'ignored' });
+      }
+      if (req.method === 'POST' && (path === '/worker/next' || path === '/worker/report')) {
+        if (!sameSecret(req.headers.authorization, `Bearer ${workerSecret}`)) throw new HttpError(401, 'worker-unauthorized');
+        if (path === '/worker/next') {
+          await body(req, 1024);
+          return json(res, 200, { job: engine.next() });
+        }
+        const report = reportSchema.safeParse(parseJson(await body(req, MAX_REPORT)));
+        if (!report.success) throw new HttpError(400, 'invalid-report');
+        const result = engine.report(report.data);
+        return json(res, result === 'invalid' ? 409 : 200, { status: result });
+      }
+      throw new HttpError(404, 'not-found');
+    })().catch((error: unknown) => {
+      if (error instanceof HttpError) {
+        if (error.status === 413) res.setHeader('connection', 'close');
+        json(res, error.status, { error: error.code });
+      } else {
+        console.error('gateway request failed');
+        json(res, 500, { error: 'internal-error' });
+      }
+    }).finally(() => { pending--; });
+  });
+  server.setTimeout(15_000, (socket) => socket.destroy());
+  return server;
+}
