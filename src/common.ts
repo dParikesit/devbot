@@ -65,6 +65,7 @@ const protectedNames = new Set([
   '.github', '.gitlab', '.gitlab-ci.yml', '.circleci', '.buildkite', 'jenkinsfile', '.azure-pipelines',
   'azure-pipelines.yml', '.travis.yml', 'bitbucket-pipelines.yml', '.gitmodules', '.gitattributes',
   '.opencode', 'opencode.json', 'opencode.jsonc', '.devcontainer', 'codeowners', 'agents.md',
+  'gateway.toml', 'bootstrap-v1.json', 'active-turn.json',
 ]);
 export function publishablePath(value: string): boolean {
   return safeTreePath(value) && value.toLowerCase().split('/').every((part) => !protectedNames.has(part)
@@ -94,6 +95,7 @@ export type Change = z.infer<typeof changesSchema>[number];
 const text = z.string().min(1).max(MAX_TEXT);
 export const jobSchema = z.strictObject({
   id: nonce,
+  route: z.string().regex(/^[0-9a-f]{64}$/),
   repo: repoName,
   issue: positiveId,
   branch: z.string(),

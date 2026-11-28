@@ -11,14 +11,13 @@ services:
     environment:
       HOST: 0.0.0.0
       DEVBOT_DB: /state/gateway.sqlite
-      DEVBOT_GATEWAY_CONFIG: /etc/devbot/gateway.json
+      DEVBOT_GATEWAY_CONFIG: /etc/devbot/gateway.toml
       DEVBOT_GITHUB_PRIVATE_KEY_FILE: /run/secrets/app_private_key
       DEVBOT_WEBHOOK_SECRET_FILE: /run/secrets/webhook_secret
-      DEVBOT_WORKER_TOKEN_FILE: /run/secrets/worker_token
     volumes:
       - gateway-data:/state
-      - ./gateway.json:/etc/devbot/gateway.json:ro
-    secrets: [app_private_key, webhook_secret, worker_token]
+      - ./gateway.toml:/etc/devbot/gateway.toml:ro
+    secrets: [app_private_key, webhook_secret]
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 30s
@@ -40,8 +39,6 @@ secrets:
     file: ./secrets/app-private-key.pem
   webhook_secret:
     file: ./secrets/webhook-secret
-  worker_token:
-    file: ./secrets/worker-token
 volumes:
   gateway-data:
   caddy-data:

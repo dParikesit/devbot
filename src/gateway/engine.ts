@@ -16,16 +16,26 @@ class MissingBase extends Error {}
 
 export class Engine {
   private ticking = false;
+  private readonly routes: string;
+  private readonly routesByInstance: ReadonlyMap<string, string>;
   constructor(
     readonly store: Store,
     readonly config: GatewayConfig,
     private readonly gh: GitHub,
     private readonly now = Date.now,
     private readonly note: (message: string) => void = (message) => console.error(message),
-  ) {}
+  ) {
+    this.routes = JSON.stringify(config.repositories.map((r) => r.route));
+    this.routesByInstance = new Map([...config.instances].map(([id]) =>
+      [id, JSON.stringify(config.repositories.filter((r) => r.instance === id).map((r) => r.route))]));
+  }
 
-  private repoFor(item: { repo: string; repoId: number; installation: number }): Repository | undefined {
-    return this.config.repositories.find((r) => r.name === item.repo && r.id === item.repoId && r.installation === item.installation);
+  paused(): boolean { return this.store.paused(this.routes); }
+
+  private repoFor(item: { repo: string; repoId: number; installation: number } & ({ route: string } | { job: Job })): Repository | undefined {
+    const route = 'route' in item ? item.route : item.job.route;
+    return this.config.repositories.find((r) => r.name === item.repo && r.id === item.repoId
+      && r.installation === item.installation && r.route === route);
   }
   private save(task: Task) {
     task.updated = this.now();
@@ -64,7 +74,7 @@ export class Engine {
   }
 
   private async tickIntake() {
-    const item = this.store.incoming(this.now());
+    const item = this.store.incoming(this.now(), this.routes);
     if (!item) return;
     const { event } = item;
     try {
@@ -86,18 +96,17 @@ export class Engine {
     if (event.kind === 'start') {
       const key = keyFor(repo.name, event.number);
       const prior = this.store.get(key);
-      if (prior && (prior.stage !== 'blocked' || prior.session || prior.dispatchRecorded
+      if (prior && (!this.repoFor(prior) || prior.stage !== 'blocked' || prior.session || prior.dispatchRecorded
         || !['base-branch-missing', 'worktree-unavailable', 'dispatch-unconfirmed'].includes(prior.reason ?? ''))) return;
       if (!(await this.gh.permission(repo, event.actor)).maintain) return;
       const issue = await this.gh.issue(repo, event.number);
       if (!issue?.open || !issue.labels.includes(repo.label)) return;
-      if (this.store.pending() >= 50) throw new Error('queue-full');
-      const defaultBranch = await this.gh.defaultBranch(repo);
-      const base = repo.baseBranch ?? defaultBranch;
+      if (this.store.pending(this.routes) >= 50) throw new Error('queue-full');
+      const base = repo.baseBranch ?? await this.gh.defaultBranch(repo);
       const rootSha = await this.gh.ref(repo, base);
       const text = boundedText(`Title: ${event.title}\n\n${event.text}`) || '(no issue text)';
       const job: Job = {
-        id: randomUUID(), repo: repo.name, issue: event.number, branch: branchFor(event.number), base,
+        id: randomUUID(), route: repo.route, repo: repo.name, issue: event.number, branch: branchFor(event.number), base,
         // A missing ref is stored only for a blocked, unstarted task; never dispatched.
         rootSha: rootSha ?? '0'.repeat(40), expected: rootSha ?? '0'.repeat(40),
         pull: null, session: null, worktree: null, kind: 'start', clean: true, text: rootSha ? text : '(handled)',
@@ -135,7 +144,7 @@ export class Engine {
       delete task.reason;
       this.save(task);
     };
-    if (this.store.pending() >= 50) throw new Error('queue-full');
+    if (this.store.pending(this.routes) >= 50) throw new Error('queue-full');
     if (task.pull) {
       const p = await this.gh.pull(repo, task.pull);
       if (!this.ownedPull(repo, task, p) || p.head !== task.head || await this.gh.ref(repo, task.job.branch) !== task.head) {
@@ -158,15 +167,17 @@ export class Engine {
     };
   }
 
-  next(): Job | null {
+  next(instance: string): Job | null {
+    const routes = this.routesByInstance.get(instance);
+    if (!routes) return null;
     return this.store.atomic(() => {
       const offer = (task: Task): Job => ({
         ...task.job, dispatchRecorded: !!task.dispatchRecorded,
         ...(task.session && task.worktree ? { knownSession: task.session, knownWorktree: task.worktree } : {}),
       });
-      const running = this.store.first('running');
+      const running = this.store.first('running', routes);
       if (running) return this.repoFor(running) ? offer(running) : null;
-      const task = this.store.first('queued');
+      const task = this.store.first('queued', routes);
       if (!task || !this.repoFor(task)) return null;
       task.stage = 'running';
       this.save(task);
@@ -174,9 +185,11 @@ export class Engine {
     });
   }
 
-  report(report: Report): 'accepted' | 'stale' | 'invalid' {
+  report(instance: string, report: Report): 'accepted' | 'stale' | 'invalid' {
+    const routes = this.routesByInstance.get(instance);
+    if (!routes) return 'stale';
     return this.store.atomic(() => {
-      const task = this.store.first('running');
+      const task = this.store.first('running', routes);
       if (!task || task.job.id !== report.id || !this.repoFor(task)) return 'stale';
       if (report.kind === 'dispatch') {
         // An acknowledged intent is single-use even if the local journal is lost or a second worker is started.
@@ -218,13 +231,10 @@ export class Engine {
   }
 
   private async tickPublish() {
-    const task = this.store.first('publishing', this.now());
+    const task = this.store.first('publishing', this.routes, this.now());
     if (!task) return;
     const repo = this.repoFor(task);
-    if (!repo) {
-      this.store.atomic(() => this.block(task, 'stale-pull'));
-      return;
-    }
+    if (!repo) return;
     try {
       await this.publish(repo, task);
     } catch (error) {
@@ -335,7 +345,7 @@ export class Engine {
   }
 
   private async tickOutbox() {
-    const post = this.store.outgoing(this.now());
+    const post = this.store.outgoing(this.now(), this.routes);
     if (!post) return;
     const task = this.store.get(post.key);
     const repo = task && this.repoFor(task);

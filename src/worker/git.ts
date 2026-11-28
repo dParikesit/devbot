@@ -5,7 +5,7 @@ import { lstat, mkdir, mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { changesSchema, publishablePath, safeTreePath } from '../common.ts';
 import type { BlockReason, Change, Job } from '../common.ts';
-import type { MappedRepo } from './config.ts';
+import type { MappedRepo } from '../control.ts';
 
 const MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 const MAX_TREE_FILES = 4_000;
@@ -71,6 +71,8 @@ const beneath = (parent: string, child: string) => {
   return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel));
 };
 const shellQuote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
+const sshCommand = 'ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o IdentitiesOnly=yes -o IdentityAgent=none';
+const nodeValidator = '/usr/local/libexec/devbot-validate-node';
 
 export interface Work {
   prepare(job: Job): Promise<string>;
@@ -82,6 +84,7 @@ export class GitWork implements Work {
     private readonly repositories: Record<string, MappedRepo>,
     private readonly dataDir: string,
     private readonly fetchForTest?: (cwd: string, remote: string, refspec: string) => Promise<void>,
+    private readonly validatorPathForTest?: string,
   ) {}
 
   private git(cwd: string, args: string[], extra: NodeJS.ProcessEnv = {}, limit?: number, data?: Buffer) {
@@ -93,15 +96,16 @@ export class GitWork implements Work {
     ], cwd, {
       ...scopedEnv(process.env.HOME), GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_SYSTEM: '/dev/null',
       GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: 'https:ssh', GIT_NO_REPLACE_OBJECTS: '1',
-      GIT_SSH_COMMAND: 'ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o IdentitiesOnly=yes',
+      GIT_SSH_COMMAND: `${sshCommand} -o IdentityFile=none`,
       ...extra,
     }, limit, 45_000, data);
   }
 
   private async context(job: Job) {
     const mapping = Object.hasOwn(this.repositories, job.repo) && this.repositories[job.repo];
-    if (!mapping) return fail('worktree-unavailable');
-    const source = await realpath(mapping.directory);
+    if (!mapping || mapping.route !== job.route) return fail('worktree-unavailable');
+    const source = await realpath(mapping.local);
+    if (source !== mapping.local || beneath(this.dataDir, source) || beneath(source, this.dataDir)) return fail('worktree-unavailable');
     const top = decode(await this.git(source, ['rev-parse', '--show-toplevel'])).trim();
     if (await realpath(top) !== source) return fail('worktree-unavailable');
 
@@ -113,11 +117,15 @@ export class GitWork implements Work {
     const urls = fields(await this.git(source, ['config', '--local', '--no-includes', '--null', '--get-all', 'remote.origin.url']));
     const origin = urls.length === 1 ? normalizeOrigin(urls[0]) : null;
     if (origin?.name !== job.repo) return fail('worktree-unavailable');
-    const desiredRoot = path.resolve(mapping.worktrees);
-    if (beneath(source, desiredRoot) || beneath(desiredRoot, source)) return fail('worktree-unavailable');
-    await mkdir(desiredRoot, { recursive: true, mode: 0o700 });
-    // No symlink/alias for the operator-owned worktree root.
-    if (await realpath(desiredRoot) !== desiredRoot) return fail('worktree-unavailable');
+    let desiredRoot = this.dataDir;
+    for (const component of ['worktrees', mapping.worktreeRoot]) {
+      desiredRoot = path.join(desiredRoot, component);
+      await mkdir(desiredRoot, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'EEXIST') throw error;
+      });
+      const st = await lstat(desiredRoot);
+      if (!st.isDirectory() || (st.mode & 0o077) || st.uid !== process.getuid?.()) return fail('worktree-unavailable');
+    }
     const digest = createHash('sha256').update(job.repo).digest('hex').slice(0, 20);
     const worktree = path.join(desiredRoot, `${digest}-issue-${job.issue}`);
     if (job.worktree && job.worktree !== worktree) return fail('worktree-unavailable');
@@ -149,11 +157,13 @@ export class GitWork implements Work {
       const fetchRef = `refs/devbot/fetched/${job.issue}`;
       const remote = c.origin.protocol === 'ssh' ? `git@github.com:${job.repo}.git` : `https://github.com/${job.repo}.git`;
       let ssh: NodeJS.ProcessEnv = {};
-      if (c.origin.protocol === 'ssh' && c.mapping.sshIdentity) {
-        const identity = await realpath(c.mapping.sshIdentity);
-        if (!(await lstat(identity)).isFile()) return fail('worktree-unavailable');
-        // OpenChamber intentionally does not inherit SSH_AUTH_SOCK.
-        ssh = { GIT_SSH_COMMAND: `ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o IdentitiesOnly=yes -i ${shellQuote(identity)}` };
+      if ((c.origin.protocol === 'ssh') !== (c.mapping.sshIdentity === 'deploy-key')) return fail('worktree-unavailable');
+      if (c.origin.protocol === 'ssh') {
+        const identity = path.join(this.dataDir, 'ssh', job.repo);
+        const stat = await lstat(identity);
+        if (await realpath(identity) !== identity || !stat.isFile() || (stat.mode & 0o077)
+          || stat.uid !== process.getuid?.()) return fail('worktree-unavailable');
+        ssh = { GIT_SSH_COMMAND: `${sshCommand} -i ${shellQuote(identity)}` };
       }
       const refspec = `+refs/heads/${upstream}:${fetchRef}`;
       if (this.fetchForTest) await this.fetchForTest(c.source, remote, refspec);
@@ -285,10 +295,15 @@ export class GitWork implements Work {
             entry.mode === '100755' ? 0o700 : 0o600);
           try { await handle.writeFile(bytes); } finally { await handle.close(); }
         }
-        const [executable, ...args] = c.mapping.validator;
         try {
-          // Fixed operator config only. No shell, token, checkout metadata, model output, or inherited credentials.
-          await run(executable, [...args, snapshot], snapshot, scopedEnv(undefined), 256 * 1024, 180_000);
+          if (!this.validatorPathForTest) {
+            const stat = await lstat(nodeValidator);
+            if (!stat.isFile() || stat.uid !== 0 || (stat.mode & 0o022) || await realpath(nodeValidator) !== nodeValidator) {
+              return fail('validation-failed');
+            }
+          }
+          // Only the LAN-installed executable and a locally generated snapshot path.
+          await run(this.validatorPathForTest ?? nodeValidator, [snapshot], snapshot, scopedEnv(undefined), 256 * 1024, 180_000);
         } catch { return fail('validation-failed'); }
       } finally { await rm(snapshot, { recursive: true, force: true }); }
       await this.assertWorktree(c, job);

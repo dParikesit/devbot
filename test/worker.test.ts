@@ -9,14 +9,14 @@ import type { Job, Report } from '../src/common.ts';
 import { GitWork, normalizeOrigin, WorkError } from '../src/worker/git.ts';
 import { FileJournal, Runner, readOutcome } from '../src/worker/runner.ts';
 import type { Gateway } from '../src/worker/runner.ts';
-import { rootSha, temp } from './fixtures.ts';
+import { repo, rootSha, scope, temp } from './fixtures.ts';
 
 const makeJob = (sha = rootSha): Job => ({
-  id: randomUUID(), repo: 'orion/rocket', issue: 7, branch: 'devbot/issue-7', base: 'staging', rootSha: sha,
+  id: randomUUID(), route: repo.route, repo: 'orion/rocket', issue: 7, branch: 'devbot/issue-7', base: 'staging', rootSha: sha,
   expected: sha, pull: null, session: null, worktree: null, kind: 'start', clean: true, text: 'Fix the cabin.',
 });
 const resultLine = (job: Job, state: string) => `DEVBOT_OUTCOME {"turn":"${job.id}","state":"${state}"}`;
-const settings = { agent: 'devbot-builder', model: 'test/model', turnMinutes: 45 };
+const settings = { agent: 'devbot-builder', model: 'test/model', turnMinutes: 45 } as const;
 
 test('GitHub HTTPS, SSH and SCP-style origin URLs are normalized, and other origins are rejected', () => {
   for (const [url, protocol] of [
@@ -58,10 +58,11 @@ test('real Git worktree uses the mapped clone and pinned staging commit, leaves 
   g(['checkout-index', '--all']);
   g(['remote', 'add', 'origin', 'git@github.com:Other/Rocket.git']);
   writeFileSync(path.join(source, 'result.txt'), 'maintainer edits left untouched\n');
-  const mapping = {
-    'orion/rocket': { directory: source, worktrees: path.join(root, 'worktrees'),
-      validator: ['/bin/sh', '-ceu', 'test ! -e "$1/.git"; test "$(cat "$1/result.txt")" = "verified"; test -z "${GITHUB_TOKEN:-}"', 'validate'] as [string, ...string[]] },
-  };
+  const mapping = { 'orion/rocket': { name: repo.name, route: repo.route,
+    local: source, worktreeRoot: 'fixture', sshIdentity: 'deploy-key', validator: 'node' } } as const;
+  const validator = path.join(root, 'validate');
+  writeFileSync(validator, '#!/bin/sh -eu\ntest ! -e "$1/.git"\ntest "$(cat "$1/result.txt")" = "verified"\ntest -z "${GITHUB_TOKEN:-}"\n',
+    { mode: 0o700 });
   const job = makeJob(staging);
   let fetches = 0;
   const work = new GitWork(mapping, data, async (cwd, remote, refspec) => {
@@ -70,11 +71,16 @@ test('real Git worktree uses the mapped clone and pinned staging commit, leaves 
     assert.equal(remote, 'git@github.com:orion/rocket.git');
     assert.match(refspec, /^\+refs\/heads\/(?:staging|devbot\/issue-7):refs\/devbot\/fetched\/7$/);
     g(['update-ref', 'refs/devbot/fetched/7', refspec.includes('/staging:') ? staging : published]);
-  });
+  }, validator);
   await assert.rejects(work.prepare(job), new WorkError('worktree-unavailable'));
   assert.equal(fetches, 0);
   g(['remote', 'set-url', 'origin', 'ssh://git@github.com/Orion/Rocket.git']);
+  await assert.rejects(work.prepare(job), new WorkError('worktree-unavailable'));
+  const key = path.join(data, 'ssh/orion/rocket');
+  mkdirSync(path.dirname(key), { recursive: true, mode: 0o700 });
+  writeFileSync(key, 'fixture (never passed to ssh)', { mode: 0o600 });
   const worktree = await work.prepare(job);
+  assert.equal(path.dirname(worktree), path.join(data, 'worktrees/fixture'));
   assert.equal(fetches, 1);
   assert.equal(git(worktree, ['branch', '--show-current']), 'devbot/issue-7');
   assert.equal(git(worktree, ['rev-parse', 'HEAD']), staging);
@@ -145,7 +151,7 @@ test('restart after ambiguous SDK start never creates a second session; unrelate
     async prepare() { return '/local/worktree'; },
     async verifyAndValidate(): Promise<never> { throw Error('must not validate'); },
   };
-  let runner = new Runner(new FileJournal(dir), gateway, host, work, settings, () => at);
+  let runner = new Runner(new FileJournal(dir, scope), gateway, host, work, settings, () => at);
   await runner.tick();
   const event: GuestSessionEventRequest = {
     v: 1, requestId: 'request', event: { id: 'event', type: 'session-created', at, session: { id: 'ses_other', parentId: null },
@@ -153,7 +159,7 @@ test('restart after ambiguous SDK start never creates a second session; unrelate
     content: { type: 'session-created', sessionTitle: title! },
   };
   runner.observe(event);
-  runner = new Runner(new FileJournal(dir), gateway, host, work, settings, () => at);
+  runner = new Runner(new FileJournal(dir, scope), gateway, host, work, settings, () => at);
   at += 65_000;
   await runner.tick();
   assert.equal(starts, 1);
@@ -165,7 +171,7 @@ test('a correlated callback is durably recorded, but a permission wait never val
   const job = makeJob();
   const at = Date.now();
   const reports: Report[] = [];
-  const journal = new FileJournal(dir);
+  const journal = new FileJournal(dir, scope);
   const gateway: Gateway = {
     async next() { return { ...job, dispatchRecorded: reports.some((r) => r.kind === 'dispatch') }; },
     async report(value) { reports.push(value); return 'accepted'; },

@@ -1,11 +1,15 @@
-import { closeSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { ServiceHostError } from '@openchamber/sdk';
 import type { GuestSessionEventRequest, ServiceHost } from '@openchamber/sdk';
 import { z } from 'zod';
 import { directory, jobSchema, questionText, reportSchema, sessionId, issueUrl } from '../common.ts';
 import type { BlockReason, Job, Report } from '../common.ts';
-import type { WorkerConfig } from './config.ts';
+import { digest, revision, workerSnapshot } from '../control.ts';
+import type { WorkerSnapshot } from '../control.ts';
+import { sameScope, scopeOf, scopeSchema } from './config.ts';
+import type { Bootstrap, Scope } from './config.ts';
+import { readPrivate, writePrivate } from './private-files.ts';
 import { WorkError } from './git.ts';
 import type { Work } from './git.ts';
 
@@ -15,19 +19,91 @@ export interface Gateway {
 }
 
 export class RemoteGateway implements Gateway {
-  constructor(private readonly config: WorkerConfig) {}
-  private async request(route: string, body: unknown): Promise<unknown> {
-    const res = await fetch(`${this.config.gateway}${route}`, {
+  private snapshot?: WorkerSnapshot;
+  private offered?: Job;
+  constructor(private readonly bootstrap: Bootstrap, private readonly bindings: SessionBindings, private readonly fetcher = fetch) {}
+  private async request(route: string, body: unknown, revision?: string): Promise<unknown> {
+    const res = await this.fetcher(`${this.bootstrap.gateway}/worker/v1/${route}`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(12_000),
-      headers: { authorization: `Bearer ${this.config.workerToken}`, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${this.bootstrap.token}`, 'x-devbot-instance': this.bootstrap.instance,
+        'content-type': 'application/json', ...(revision ? { 'x-devbot-config': revision } : {}) },
       body: JSON.stringify(body),
     });
-    if (!res.ok) throw new Error('gateway-request-failed');
-    return res.json();
+    if (!res.ok) throw new GatewayError(res.status);
+    if (!res.body) throw new Error('gateway-response-unavailable');
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > 128 * 1024) throw new Error('gateway-response-too-large');
+        chunks.push(value);
+      }
+    } finally { await reader.cancel().catch(() => {}); }
+    return JSON.parse(Buffer.concat(chunks).toString());
   }
-  async next() { return z.strictObject({ job: jobSchema.nullable() }).parse(await this.request('/worker/next', {})).job; }
+  async refresh() {
+    this.snapshot = undefined;
+    this.offered = undefined;
+    const snapshot = workerSnapshot.parse(await this.request('config', {}));
+    if (snapshot.instance !== this.bootstrap.instance || digest({ ...snapshot, revision: '' }) !== snapshot.revision) {
+      throw new Error('gateway-config-mismatch');
+    }
+    this.snapshot = snapshot;
+    return snapshot;
+  }
+  async next() {
+    if (!this.snapshot) throw new Error('gateway-config-unavailable');
+    const job = z.strictObject({ job: jobSchema.nullable() }).parse(await this.request('next', {}, this.snapshot.revision)).job;
+    if (job) {
+      if (!this.snapshot.repositories.some((r) => r.name === job.repo && r.route === job.route)) throw new Error('job-route-mismatch');
+      for (const [session, worktree] of [[job.session, job.worktree], [job.knownSession, job.knownWorktree]]) {
+        if (session && !this.bindings.matches(job, session, worktree!)) throw new Error('local-session-binding-unavailable');
+      }
+      if (job.kind === 'start' && !job.dispatchRecorded && this.bindings.has(job)) throw new Error('existing-local-session');
+    }
+    this.offered = job ?? undefined;
+    return job;
+  }
   async report(value: Report) {
-    return z.strictObject({ status: z.enum(['accepted', 'stale']) }).parse(await this.request('/worker/report', value)).status;
+    if (!this.snapshot || this.offered?.id !== value.id) throw new Error('report-route-mismatch');
+    if (value.kind === 'bound') this.bindings.record(this.offered, value.session, value.worktree);
+    return z.strictObject({ status: z.enum(['accepted', 'stale']) })
+      .parse(await this.request('report', value, this.snapshot.revision)).status;
+  }
+}
+export class GatewayError extends Error {
+  constructor(readonly status: number) { super('gateway-request-failed'); }
+}
+
+const bindingSchema = z.strictObject({ scope: scopeSchema, route: revision, session: sessionId, worktree: directory });
+export class SessionBindings {
+  private readonly root: string;
+  constructor(dataDir: string, private readonly scope: Scope) { this.root = path.join(dataDir, 'sessions-v1'); }
+  private file(job: Job) {
+    mkdirSync(this.root, { mode: 0o700, recursive: true });
+    if (realpathSync(this.root) !== this.root) throw new Error('unsafe session bindings');
+    return path.join(this.root, `${digest([job.repo, job.issue])}.json`);
+  }
+  private read(job: Job) {
+    const saved = readPrivate(this.file(job), 4096);
+    return saved === null ? null : bindingSchema.parse(JSON.parse(saved));
+  }
+  has(job: Job) { return !!this.read(job); }
+  matches(job: Job, session: string, worktree: string) {
+    const saved = this.read(job);
+    return !!saved && sameScope(this.scope, saved.scope) && saved.route === job.route
+      && saved.session === session && saved.worktree === worktree;
+  }
+  record(job: Job, session: string, worktree: string) {
+    if (this.has(job)) {
+      if (!this.matches(job, session, worktree)) throw new Error('conflicting session binding');
+    } else writePrivate(this.file(job), JSON.stringify(bindingSchema.parse({
+      scope: scopeOf(this.scope), route: job.route, session, worktree,
+    })));
   }
 }
 
@@ -37,33 +113,29 @@ const stateSchema = z.strictObject({
   dispatched: z.number().int(), lastEvent: z.string().max(256).optional(),
   signal: z.enum(['failed', 'permission', 'deleted']).optional(),
   bound: z.boolean(), result: reportSchema.optional(),
-});
+}).refine((s) => (s.mode === 'result') === !!s.result && (!s.result || s.result.id === s.job.id));
 type State = z.infer<typeof stateSchema>;
+const envelope = z.strictObject({ version: z.literal(1), scope: scopeSchema, state: stateSchema });
 export interface Journal {
   read(): State | null;
   write(state: State | null): void;
 }
 export class FileJournal implements Journal {
   private readonly file: string;
-  constructor(private readonly root: string) { this.file = path.join(root, 'active-turn.json'); }
+  constructor(root: string, private readonly scope: Scope) { this.file = path.join(root, 'active-turn.json'); }
   read(): State | null {
-    try { return stateSchema.parse(JSON.parse(readFileSync(this.file, 'utf8'))); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    try {
+      const saved = readPrivate(this.file, 3_000_000);
+      if (saved === null) return null;
+      const journal = envelope.parse(JSON.parse(saved));
+      if (!sameScope(this.scope, journal.scope)) throw new Error();
+      return journal.state;
+    } catch {
       throw new Error('worker journal is unreadable');
     }
   }
   write(state: State | null): void {
-    if (!state) {
-      try { unlinkSync(this.file); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    } else {
-      const tmp = `${this.file}.tmp`;
-      const fd = openSync(tmp, 'w', 0o600);
-      try { writeFileSync(fd, JSON.stringify(state)); fsyncSync(fd); } finally { closeSync(fd); }
-      renameSync(tmp, this.file);
-    }
-    const fd = openSync(this.root, 'r');
-    try { fsyncSync(fd); } finally { closeSync(fd); }
+    writePrivate(this.file, state ? JSON.stringify({ version: 1, scope: scopeOf(this.scope), state }) : null);
   }
 }
 
@@ -107,7 +179,7 @@ export class Runner {
     private readonly gateway: Gateway,
     private readonly host: Sessions,
     private readonly work: Work,
-    private readonly config: Pick<WorkerConfig, 'model' | 'agent' | 'turnMinutes'>,
+    private readonly config: Pick<WorkerSnapshot, 'model' | 'agent' | 'turnMinutes'>,
     private readonly now = Date.now,
   ) { this.state = journal.read(); }
 
@@ -148,6 +220,10 @@ export class Runner {
         this.reset();
       }
       if (!job) return;
+      if (this.state) {
+        const stable = ({ dispatchRecorded, knownSession, knownWorktree, ...original }: Job) => digest(original);
+        if (stable(this.state.job) !== stable(job)) throw new Error('gateway changed the current job');
+      }
       if (!this.state) {
         this.state = {
           job, mode: job.dispatchRecorded ? 'dispatching' : 'new',
@@ -165,8 +241,7 @@ export class Runner {
       }
       if (state.mode === 'active' || state.mode === 'dispatching') await this.reconcile(state);
       if (state.mode === 'result' && state.result) {
-        await this.gateway.report(state.result);
-        this.reset();
+        if (await this.gateway.report(state.result) === 'accepted') this.reset();
       }
     } finally { this.active = false; }
   }

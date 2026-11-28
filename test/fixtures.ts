@@ -1,15 +1,32 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import type { Change } from '../src/common.ts';
-import type { GatewayConfig, Repository } from '../src/gateway/config.ts';
+import { parseGatewayToml } from '../src/gateway/config.ts';
 import type { GitHub, Pull } from '../src/gateway/github.ts';
+import type { Repository } from '../src/gateway/config.ts';
 
 export const rootSha = 'a'.repeat(40);
 export const stageSha = 'b'.repeat(40);
-export const repo = { name: 'orion/rocket', id: 45, installation: 123, label: 'devbot' } satisfies Repository;
-export const config = {
-  appId: 42, botLogin: 'my-devbot[bot]', repositories: [repo],
-} satisfies GatewayConfig;
+export const workerSecret = randomBytes(32).toString('base64url');
+export const scope = { gateway: 'https://gateway.example.org', instance: 'openchamber' };
+export const configToml = `
+appId = 42
+botLogin = "my-devbot[bot]"
+[instances.openchamber]
+id = "openchamber"
+token = "${workerSecret}"
+model = "test/model"
+[repo.Orion.Rocket]
+remote = "ORION/ROCKET"
+local = "/lan/rocket"
+instance = "openchamber"
+id = 45
+installation = 123
+label = "devbot"
+`;
+export const config = parseGatewayToml(configToml);
+export const repo = config.repositories[0];
 export const initialChanges: Change[] = [{ path: 'src/main.ts', contents: Buffer.from('export const number = 1;\n').toString('base64') }];
 export const revisionChanges: Change[] = [{ path: 'src/main.ts', contents: Buffer.from('export const number = 2;\n').toString('base64') }];
 export const temp = (name: string, t: { after(fn: () => void): unknown }) => {

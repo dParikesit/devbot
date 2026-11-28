@@ -7,12 +7,12 @@
     "apiVersion": 1,
     "engines": { "openchamber": ">=2.8.1" },
     "contributes": {
-      "panel": { "id": "devbot", "name": "Devbot", "icon": "robot-2" },
+      "panel": { "id": "devbot", "name": "Devbot", "icon": "robot-2", "entry": "panel/index.html" },
       "service": {
         "entry": "service/main.js",
         "runtime": "host",
         "keepRunning": true,
-        "permissions": { "exec": ["git", "ssh"] }
+        "permissions": { "exec": ["git", "ssh", "/usr/local/libexec/devbot-validate-node"] }
       },
       "sessionControl": { "content": true },
       "sessionEvents": {

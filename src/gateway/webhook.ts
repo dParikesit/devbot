@@ -4,7 +4,7 @@ import { boundedText, login, positiveId, repoName } from '../common.ts';
 import type { GatewayConfig } from './config.ts';
 
 export type Intake = {
-  key: string; repo: string; repoId: number; installation: number; actor: string; number: number;
+  key: string; repo: string; repoId: number; installation: number; route: string; actor: string; number: number;
 } & (
   { kind: 'start'; title: string; text: string }
   | { kind: 'command'; thread: 'issue' | 'pull'; mode: 'answer' | 'revise' | 'retry'; text: string; turn: string | null }
@@ -50,7 +50,7 @@ export function takeEvent(event: string | undefined, payload: unknown, config: G
   const repo = config.repositories.find((r) => r.name === repository.full_name && r.id === repository.id && r.installation === installation.id);
   const actor = sender.login.toLowerCase();
   if (!repo || (repo.actors && !repo.actors.includes(actor))) return null;
-  const base = { repo: repo.name, repoId: repo.id, installation: repo.installation, actor };
+  const base = { repo: repo.name, repoId: repo.id, installation: repo.installation, route: repo.route, actor };
   if (event === 'issues' && action === 'labeled') {
     const tagged = label.safeParse(payload);
     if (!tagged.success || tagged.data.issue.pull_request || tagged.data.label.name !== repo.label) return null;

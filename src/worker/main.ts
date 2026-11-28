@@ -1,69 +1,137 @@
-import { chmodSync, lstatSync, readFileSync } from 'node:fs';
+import { chmodSync, lstatSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { createServiceHost, SESSION_EVENTS_PATH, readSessionEventRequest } from '@openchamber/sdk';
-import { body, json, sameSecret } from '../common.ts';
-import { workerConfigSchema } from './config.ts';
+import { body, HttpError, json, parseJson, sameSecret } from '../common.ts';
+import { bootstrapSchema, loadBootstrap, sameScope, saveBootstrap, scopeOf } from './config.ts';
 import { GitWork } from './git.ts';
-import { FileJournal, RemoteGateway, Runner } from './runner.ts';
+import { FileJournal, GatewayError, RemoteGateway, Runner, SessionBindings } from './runner.ts';
 
 const env = process.env;
 const port = Number(env.OPENCHAMBER_SERVICE_PORT);
 const token = env.OPENCHAMBER_SERVICE_TOKEN;
-const dataDir = env.OPENCHAMBER_SERVICE_DATA_DIR;
-if (!port || !token || !dataDir || !path.isAbsolute(dataDir)) {
+const dir = env.OPENCHAMBER_SERVICE_DATA_DIR;
+if (!port || !token || !dir || !path.isAbsolute(dir)) {
   console.error('devbot must be started by OpenChamber');
+  process.exit(1);
+}
+const dataDir: string = dir;
+process.umask(0o077);
+try {
+  const stat = lstatSync(dataDir);
+  if (!stat.isDirectory() || stat.uid !== process.getuid?.() || realpathSync(dataDir) !== dataDir) throw new Error();
+  chmodSync(dataDir, 0o700);
+} catch {
+  console.error('devbot service data directory is unsafe');
   process.exit(1);
 }
 const host = createServiceHost({ env });
 let runner: Runner | undefined;
-let interval = 5_000;
-let noted = false;
+let saving = false;
+let ticking = false;
 let failures = 0;
 let stopping = false;
+let timer: NodeJS.Timeout | undefined;
+let lastNotice: string | null | undefined;
+const missing = 'Open the Devbot panel and enter the gateway URL, instance ID and token.';
+const journalProblem = 'Devbot paused: the local turn journal could not be safely read or is for another connection. See the migration/recovery guide.';
+const routeProblem = 'Devbot paused: restore the active turn’s original repository route in the gateway TOML.';
+let status = 'starting';
+
+function notice(text: string | null) {
+  if (lastNotice === text) return;
+  lastNotice = text;
+  void host.needsConfiguration(text).catch(() => { if (lastNotice === text) lastNotice = undefined; });
+}
+function schedule(delay: number) {
+  if (timer) clearTimeout(timer);
+  if (!stopping) timer = setTimeout(() => { void loop(); }, delay).unref();
+}
 
 const server = createServer({ requestTimeout: 5_000, headersTimeout: 3_000 }, (req, res) => {
   if (!sameSecret(req.headers.authorization, `Bearer ${token}`)) return json(res, 401, { ok: false });
-  if (req.method === 'GET' && req.url === '/health') return json(res, 200, { ok: true });
-  if (req.method !== 'POST' || req.url !== SESSION_EVENTS_PATH) return json(res, 404, { ok: false });
   void (async () => {
+    if (req.method === 'GET' && req.url === '/health') return json(res, 200, { ok: true });
+    if (req.method === 'GET' && req.url === '/config') {
+      try {
+        const saved = loadBootstrap(dataDir);
+        return json(res, 200, { configured: !!saved, scope: saved ? scopeOf(saved) : null, status });
+      } catch { return json(res, 200, { configured: false, scope: null, status: 'unsafe-local-settings' }); }
+    }
+    if (req.method === 'PUT' && req.url === '/config') {
+      const checked = bootstrapSchema.safeParse(parseJson(await body(req, 4096)));
+      if (!checked.success) throw new HttpError(400, 'invalid-settings');
+      if (ticking || saving) throw new HttpError(409, 'worker-busy');
+      saving = true;
+      try {
+        const config = checked.data;
+        const current = loadBootstrap(dataDir);
+        const journal = new FileJournal(dataDir, current ?? config);
+        let active;
+        try { active = journal.read(); } catch { throw new HttpError(409, 'journal-unavailable'); }
+        if (active && current && !sameScope(config, current)) throw new HttpError(409, 'active-turn-connection-locked');
+        try { await new RemoteGateway(config, new SessionBindings(dataDir, config)).refresh(); }
+        catch (error) {
+          throw new HttpError(error instanceof GatewayError && error.status === 401 ? 422 : 503,
+            error instanceof GatewayError && error.status === 401 ? 'gateway-credentials-rejected' : 'gateway-config-unavailable');
+        }
+        saveBootstrap(dataDir, config);
+        status = 'checking';
+        return json(res, 200, { configured: true, scope: scopeOf(config), status });
+      } finally {
+        saving = false;
+        schedule(0);
+      }
+    }
+    if (req.method !== 'POST' || req.url !== SESSION_EVENTS_PATH) throw new HttpError(404, 'not-found');
     const event = readSessionEventRequest((await body(req, 500_000)).toString());
-    if (!event) return json(res, 400, { ok: false, error: 'invalid session event' });
+    if (!event) throw new HttpError(400, 'invalid-session-event');
     runner?.observe(event);
     json(res, 200, { ok: true });
-  })().catch(() => json(res, 503, { ok: false, error: 'session event unavailable' }));
+  })().catch((error: unknown) => {
+    const code = error instanceof HttpError ? error.code : 'service-data-unavailable';
+    json(res, error instanceof HttpError ? error.status : 503, { error: code });
+  });
 });
-server.setTimeout(7_000, (socket) => socket.destroy());
+server.setTimeout(20_000, (socket) => socket.destroy());
 
 async function loop() {
-  if (stopping) return;
+  if (stopping || saving || ticking) return;
+  ticking = true;
+  let interval = 5_000;
   try {
-    if (!runner) {
-      process.umask(0o077);
-      chmodSync(dataDir!, 0o700);
-      const filename = path.join(dataDir!, 'config.json');
-      const stat = lstatSync(filename);
-      if (!stat.isFile() || (stat.mode & 0o077)) throw new Error('worker config permissions');
-      const config = workerConfigSchema.parse(JSON.parse(readFileSync(filename, 'utf8')));
-      runner = new Runner(new FileJournal(dataDir!), new RemoteGateway(config), host.sessions,
-        new GitWork(config.repositories, dataDir!), config);
-      interval = config.pollSeconds * 1_000;
-      await host.needsConfiguration(null).catch(() => {});
+    const config = loadBootstrap(dataDir);
+    if (!config) { status = 'needs-configuration'; notice(missing); return; }
+    const gateway = new RemoteGateway(config, new SessionBindings(dataDir, config));
+    const journal = new FileJournal(dataDir, config);
+    let active;
+    try { active = journal.read(); } catch { status = 'journal-unavailable'; notice(journalProblem); return; }
+    const snapshot = await gateway.refresh();
+    interval = snapshot.pollSeconds * 1000;
+    // A callback could have updated the active state during refresh. Runner reloads it synchronously below.
+    if (active && !snapshot.repositories.some((r) => r.name === active.job.repo && r.route === active.job.route)) {
+      status = 'route-paused'; notice(routeProblem); return;
     }
+    const repositories = Object.fromEntries(snapshot.repositories.map((r) => [r.name, r]));
+    runner = new Runner(journal, gateway, host.sessions, new GitWork(repositories, dataDir), snapshot);
     await runner.tick();
     failures = 0;
-  } catch {
+    status = 'connected';
+    notice(null);
+  } catch (error) {
     failures++;
-    if (!runner && !noted) {
-      noted = true;
-      console.error('devbot worker not configured; check the service data directory, config and journal');
-      await host.needsConfiguration('Add a private config.json to the Devbot service data directory on the LAN host.').catch(() => {});
-    } else if (runner && (failures === 1 || failures % 60 === 0)) console.error('devbot worker poll/reconciliation failed');
+    status = (error instanceof GatewayError && error.status === 401) ? 'credentials-rejected' : 'paused';
+    const message = status === 'credentials-rejected'
+      ? 'The gateway rejected the saved credentials. Check the instance ID and enter a new token in the Devbot panel.'
+      : 'Devbot is paused: the gateway, saved state or session binding could not be verified. Check the gateway and recovery guide.';
+    notice(message);
+    if (failures === 1 || failures % 60 === 0) console.error('devbot worker paused; configuration or reconciliation failed');
   } finally {
-    if (!stopping) setTimeout(() => { void loop(); }, Math.min(60_000, interval * Math.max(1, Math.min(failures, 6)))).unref();
+    ticking = false;
+    schedule(Math.min(60_000, interval * Math.max(1, Math.min(failures, 6))));
   }
 }
 server.listen(port, '127.0.0.1', () => { void loop(); });
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.once(signal, () => { stopping = true; server.close(() => process.exit(0)); });
+  process.once(signal, () => { stopping = true; if (timer) clearTimeout(timer); server.close(() => process.exit(0)); });
 }

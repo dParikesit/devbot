@@ -3,7 +3,7 @@ import { MAX_REPORT, MAX_WEBHOOK, HttpError, body, json, parseJson, reportSchema
 import type { Engine } from './engine.ts';
 import { takeEvent, verifyWebhook } from './webhook.ts';
 
-export function gatewayServer(engine: Engine, webhookSecret: string, workerSecret: string) {
+export function gatewayServer(engine: Engine, webhookSecret: string) {
   let pending = 0;
   const server = createServer({ headersTimeout: 5_000, requestTimeout: 12_000, maxHeaderSize: 8_192 }, (req, res) => {
     if (pending >= 40) { json(res, 503, { error: 'busy' }); return; }
@@ -26,15 +26,22 @@ export function gatewayServer(engine: Engine, webhookSecret: string, workerSecre
         if (result === 'full') throw new HttpError(503, 'inbox-full');
         return json(res, 202, { status: intake ? result : 'ignored' });
       }
-      if (req.method === 'POST' && (path === '/worker/next' || path === '/worker/report')) {
-        if (!sameSecret(req.headers.authorization, `Bearer ${workerSecret}`)) throw new HttpError(401, 'worker-unauthorized');
-        if (path === '/worker/next') {
+      if (req.method === 'POST' && (path === '/worker/v1/config' || path === '/worker/v1/next' || path === '/worker/v1/report')) {
+        const id = req.headers['x-devbot-instance'];
+        const identity = typeof id === 'string' && engine.config.instances.get(id);
+        if (!identity || !sameSecret(req.headers.authorization, `Bearer ${identity.token}`)) throw new HttpError(401, 'worker-unauthorized');
+        if (path === '/worker/v1/config') {
           await body(req, 1024);
-          return json(res, 200, { job: engine.next() });
+          return json(res, 200, identity.snapshot);
+        }
+        if (req.headers['x-devbot-config'] !== identity.snapshot.revision) throw new HttpError(409, 'stale-config');
+        if (path === '/worker/v1/next') {
+          await body(req, 1024);
+          return json(res, 200, { job: engine.next(identity.snapshot.instance) });
         }
         const report = reportSchema.safeParse(parseJson(await body(req, MAX_REPORT)));
         if (!report.success) throw new HttpError(400, 'invalid-report');
-        const result = engine.report(report.data);
+        const result = engine.report(identity.snapshot.instance, report.data);
         return json(res, result === 'invalid' ? 409 : 200, { status: result });
       }
       throw new HttpError(404, 'not-found');

@@ -1,14 +1,23 @@
 #!/bin/sh
 # Example for a trusted prebuilt Linux image that has GNU timeout, Node/npm and
-# any required dependencies mounted or baked in by the operator. No npm install.
+# any required dependencies baked in by the operator. No npm install.
 set -eu
-[ "$#" -eq 2 ]
-image=$1
-snapshot=$2
-exec /usr/bin/docker run --rm --pull=never \
+[ "$#" -eq 1 ]
+# Choose/pin this image on the LAN when installing the wrapper. The gateway
+# cannot supply the executable, image name, engine flags, or a shell command.
+image=devbot-node-check:local
+snapshot=$1
+uid="$(id -u)"
+socket="unix:///run/user/$uid/docker.sock"
+# Fail if the dedicated rootless engine is unavailable; never fall back to the
+# host-wide root socket. Root inside rootless Docker maps to the unprivileged
+# daemon UID, which owns the 0700 snapshot and can read its bind mount.
+[ "$uid" -ne 0 ]
+/usr/bin/docker --host "$socket" info --format '{{json .SecurityOptions}}' | grep -q '"name=rootless"'
+exec /usr/bin/docker --host "$socket" run --rm --pull=never \
   --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   --memory=512m --cpus=1 --pids-limit=96 \
-  --user="$(id -u):$(id -g)" \
+  --user=0:0 \
   --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777 \
   --tmpfs /workspace:rw,nosuid,nodev,size=128m,mode=1777 \
   --mount "type=bind,src=$snapshot,dst=/snapshot,readonly" \

@@ -6,18 +6,28 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import type { AddressInfo } from 'node:net';
 import type { Job, Report } from '../src/common.ts';
-import { Engine } from '../src/gateway/engine.ts';
+import { Engine as ScopedEngine } from '../src/gateway/engine.ts';
 import { GitHubApp } from '../src/gateway/github.ts';
 import { Store } from '../src/gateway/store.ts';
 import { gatewayServer } from '../src/gateway/http.ts';
 import { takeEvent } from '../src/gateway/webhook.ts';
-import { FileJournal, Runner } from '../src/worker/runner.ts';
+import { FileJournal as ScopedJournal, Runner } from '../src/worker/runner.ts';
 import type { Gateway, Journal } from '../src/worker/runner.ts';
 import { WorkError } from '../src/worker/git.ts';
-import { FakeGitHub, config, repo, rootSha, stageSha, initialChanges, revisionChanges, temp } from './fixtures.ts';
+import { FakeGitHub, config, repo, rootSha, stageSha, initialChanges, revisionChanges, scope, temp, workerSecret } from './fixtures.ts';
 
 const signedSecret = 'test-only-webhook-secret-value';
-const workerSecret = 'test-only-worker-token-value-longer';
+class Engine extends ScopedEngine {
+  override next() { return super.next(scope.instance); }
+  override report(instance: string, value: Report): ReturnType<ScopedEngine['report']>;
+  override report(value: Report): ReturnType<ScopedEngine['report']>;
+  override report(instance: string | Report, value?: Report) {
+    return typeof instance === 'string' ? super.report(instance, value!) : super.report(scope.instance, instance);
+  }
+}
+class FileJournal extends ScopedJournal { constructor(dir: string) { super(dir, scope); } }
+const workerHeaders = { authorization: `Bearer ${workerSecret}`, 'x-devbot-instance': scope.instance,
+  'x-devbot-config': config.instances.get(scope.instance)!.snapshot.revision };
 const origin = { repository: { full_name: 'Orion/Rocket', id: repo.id }, installation: { id: repo.installation } };
 const human = (login = 'maintainer') => ({ login, type: 'User' });
 const tag = (number = 7, actor = human()) => ({
@@ -38,7 +48,7 @@ function intake(engine: Engine, event: string, payload: unknown, key: string) {
   return engine.store.accept(key, takeEvent(event, payload, engine.config, key), Date.now());
 }
 async function listening(engine: Engine) {
-  const server = gatewayServer(engine, signedSecret, workerSecret);
+  const server = gatewayServer(engine, signedSecret);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const at = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -60,8 +70,8 @@ test('webhook HMAC is over raw bytes; worker endpoints require separate bearer; 
   const raw = JSON.stringify(tag());
   assert.equal((await hook(raw + ' ', sign(raw), 'd-tampered')).status, 401);
   assert.equal((await hook('bad', sign('bad'), 'bad-json')).status, 400);
-  assert.equal((await fetch(`${at}/worker/next`, { method: 'POST', headers: { authorization: `Bearer ${signedSecret}` } })).status, 401);
-  assert.equal((await fetch(`${at}/worker/report`, { method: 'POST', headers: { authorization: `Bearer ${workerSecret}` }, body: '{}' })).status, 400);
+  assert.equal((await fetch(`${at}/worker/v1/next`, { method: 'POST', headers: { ...workerHeaders, authorization: `Bearer ${signedSecret}` } })).status, 401);
+  assert.equal((await fetch(`${at}/worker/v1/report`, { method: 'POST', headers: workerHeaders, body: '{}' })).status, 400);
   const other = JSON.stringify({ ...tag(), repository: { full_name: repo.name, id: 999 } });
   assert.deepEqual(await (await hook(other, sign(other), 'other-repo')).json(), { status: 'ignored' });
   const wrongLabel = JSON.stringify({ ...tag(), label: { name: 'help' } });
@@ -77,8 +87,8 @@ test('webhook HMAC is over raw bytes; worker endpoints require separate bearer; 
   assert.deepEqual(await (await hook(raw, sign(raw), 'tag')).json(), { status: 'accepted' });
   assert.deepEqual(await (await hook(raw, sign(raw), 'tag')).json(), { status: 'duplicate' });
   await engine.tick();
-  const next = async () => (await (await fetch(`${at}/worker/next`, { method: 'POST',
-    headers: { authorization: `Bearer ${workerSecret}` } })).json() as { job: Job }).job;
+  const next = async () => (await (await fetch(`${at}/worker/v1/next`, { method: 'POST',
+    headers: workerHeaders })).json() as { job: Job }).job;
   const offered = await next();
   assert.equal(offered.base, 'main');
   assert.equal(offered.branch, 'devbot/issue-7');
@@ -122,7 +132,7 @@ test('one SQLite-backed session survives a clarification restart, reconciles amb
       return j.kind === 'revise' ? revisionChanges : initialChanges;
     },
   };
-  const settings = { agent: 'devbot-builder', model: 'test/model', turnMinutes: 45 };
+  const settings = { agent: 'devbot-builder', model: 'test/model', turnMinutes: 45 } as const;
   let runner = new Runner(new FileJournal(dir), gateway, host, work, settings, time.now);
   assert.equal(intake(engine, 'issues', tag(), 'initial'), 'accepted');
   assert.equal(intake(engine, 'issues', tag(), 'label-duplicate-delivery-id'), 'accepted');
@@ -278,7 +288,7 @@ async function interruptedTurn(t: TestContext, kind: 'answer' | 'revise') {
     async prepare(value: Job) { return value.issue === 7 ? '/local/worktree' : '/local/worktree-8'; },
     async verifyAndValidate() { observed.validations++; return revisionChanges; },
   };
-  const settings = { agent: 'devbot-builder', model: 'test/model', turnMinutes: 45 };
+  const settings = { agent: 'devbot-builder', model: 'test/model', turnMinutes: 45 } as const;
   const worker = (client: Gateway = gateway, local: Journal = journal) =>
     new Runner(local, client, host, work, settings, time.now);
   const followingRuns = async (runner = worker()) => {

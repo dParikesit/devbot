@@ -6,5 +6,8 @@ dist/
 deploy/.env
 deploy/secrets/
 deploy/gateway.json
+gateway.toml
+bootstrap-v1.json
+active-turn.json
 *.sqlite
 *.sqlite-*

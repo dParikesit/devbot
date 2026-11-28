@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Devbot connection</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font: 14px system-ui, sans-serif; margin: 16px; }
+    form, label { display: grid; gap: 6px; }
+    form { gap: 14px; max-width: 36em; }
+    input, button { font: inherit; padding: 7px; }
+    button { justify-self: start; }
+  </style>
+</head>
+<body>
+  <h1>Devbot connection</h1>
+  <p role="status" id="status">Connecting to the OpenChamber host…</p>
+  <form id="settings" autocomplete="off">
+    <label>Gateway URL <input id="gateway" type="url" placeholder="https://devbot.example.org" maxlength="512" required></label>
+    <label>Instance ID <input id="instance" type="text" placeholder="openchamber" pattern="[a-z][a-z0-9_\-]{0,63}" maxlength="64" spellcheck="false" required></label>
+    <label>Instance token <input id="token" type="password" autocomplete="new-password" spellcheck="false" maxlength="43" required></label>
+    <button type="submit" disabled id="save">Verify and save</button>
+  </form>
+  <p>Enter a fresh token for every save. Devbot never displays the saved token.</p>
+  <script src="./main.js"></script>
+</body>
+</html>

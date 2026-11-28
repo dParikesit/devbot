@@ -1,0 +1,343 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { readFileSync, writeFileSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import type { Job, Report } from '../src/common.ts';
+import { parseGatewayToml } from '../src/gateway/config.ts';
+import { Engine } from '../src/gateway/engine.ts';
+import { gatewayServer } from '../src/gateway/http.ts';
+import { Store } from '../src/gateway/store.ts';
+import { takeEvent } from '../src/gateway/webhook.ts';
+import { FileJournal, RemoteGateway, Runner, SessionBindings } from '../src/worker/runner.ts';
+import { config, configToml, FakeGitHub, initialChanges, repo, scope, temp, workerSecret } from './fixtures.ts';
+
+const secondToken = randomBytes(32).toString('base64url');
+const two = `${configToml}
+[instances.second]
+tokenFile = "/run/secrets/instance_second"
+model = "second/model"
+pollSeconds = 3
+[repo.Orion.'Moon.Base']
+remote = "Orion/Moon.Base"
+local = "/lan/SecretMoon"
+instance = "second"
+id = 46
+installation = 124
+label = "devbot"
+`;
+const both = parseGatewayToml(two, () => secondToken);
+const pathTo = {
+  config: '/worker/v1/config', next: '/worker/v1/next', report: '/worker/v1/report',
+};
+const tokenFor = (instance: string) => both.instances.get(instance)!.token;
+const revisionFor = (instance: string) => both.instances.get(instance)!.snapshot.revision;
+
+test('TOML loads inline and file token, case-insensitive names, literal dotted repo, and bounded runtime', () => {
+  let file;
+  const parsed = parseGatewayToml(two, (f) => { file = f; return `${secondToken}\n`; });
+  assert.equal(file, '/run/secrets/instance_second');
+  assert.equal(parsed.instances.get('second')!.token, secondToken);
+  assert.equal(parsed.instances.get('openchamber')!.token, workerSecret);
+  assert.equal(parsed.repositories[0].name, 'orion/rocket');
+  assert.equal(parsed.repositories[1].name, 'orion/moon.base');
+  const runtime = parsed.instances.get('second')!.snapshot;
+  assert.equal(runtime.pollSeconds, 3);
+  assert.equal(runtime.turnMinutes, 45);
+  assert.equal(runtime.agent, 'devbot-builder');
+  assert.equal(runtime.repositories[0].local, '/lan/SecretMoon');
+  assert.equal(runtime.repositories[0].worktreeRoot, 'default');
+  assert.equal(runtime.repositories[0].validator, 'node');
+  const sample = readFileSync('deploy/gateway.example.toml', 'utf8').replace('REPLACE_WITH_A_GENERATED_32_BYTE_BASE64URL_TOKEN', workerSecret);
+  assert.equal(parseGatewayToml(sample).repositories[0].name, 'dparikesit/devbot');
+});
+
+test('TOML rejects weak/duplicate secrets, identity mismatch, unsafe mappings and malformed TOML without echoing input', () => {
+  const duplicateRepo = `${configToml}\n[repo.orion.rocket]\n${configToml.split('[repo.Orion.Rocket]\n')[1].replace('id = 45', 'id = 47')}`;
+  const bad = [
+    two.replace('tokenFile = "/run/secrets/instance_second"', `token = "${workerSecret}"`),
+    two.replace('tokenFile = "/run/secrets/instance_second"', `token = "${secondToken}"\ntokenFile = "/run/secrets/instance_second"`),
+    two.replace('instance_second', 'webhook_secret'),
+    configToml.replace(workerSecret, 'A'.repeat(43)),
+    configToml.replace(workerSecret, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ'),
+    configToml.replace('id = "openchamber"', 'id = "different"'),
+    configToml.replace('instance = "openchamber"', 'instance = "unknown"'),
+    configToml.replace('ORION/ROCKET', 'orion/other'),
+    configToml.replace('/lan/rocket', '/lan/../other'),
+    `${configToml}\nworktreeRoot = "/tmp/elsewhere"`,
+    `${configToml}\nsshIdentity = "/home/operator/.ssh/id_rsa"`,
+    `${configToml}\nvalidator = ["/bin/sh", "-c", "some command"]`,
+    configToml.replace('model = "test/model"', 'model = "test/model"\nagent = "build"'),
+    configToml.replace('model = "test/model"', 'model = "test/model"\nturnMinutes = 999'),
+    configToml.replace('model = "test/model"', 'model = "test/model"\npermissions = ["allow"]'),
+    two.replace('id = 46', 'id = 45'),
+    duplicateRepo,
+    `${configToml}\nlabel = "${workerSecret}"`,
+  ];
+  for (const input of bad) assert.throws(() => parseGatewayToml(input, () => secondToken), {
+    message: 'invalid gateway TOML or instance token file',
+  });
+  assert.throws(() => parseGatewayToml(two, () => workerSecret), { message: 'invalid gateway TOML or instance token file' });
+  assert.throws(() => parseGatewayToml(two, () => { throw Error('unredacted token path'); }), {
+    message: 'invalid gateway TOML or instance token file',
+  });
+});
+
+const signedSecret = 'synthetic-only-webhook-secret';
+async function api(t: TestContext, engine: Engine) {
+  const server = gatewayServer(engine, signedSecret);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const at = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const post = (route: keyof typeof pathTo, instance: string, token: string, data: unknown = {}, revision = '') =>
+    fetch(`${at}${pathTo[route]}`, { method: 'POST', body: JSON.stringify(data), headers: {
+      authorization: `Bearer ${token}`, ...(instance ? { 'x-devbot-instance': instance } : {}),
+      'x-devbot-config': revision, 'content-type': 'application/json',
+    } });
+  return { at, post };
+}
+const take = (engine: Engine, number: number, index = 0, text?: string, id = `d-${index}-${number}`) => {
+  const r = engine.config.repositories[index];
+  const origin = { repository: { full_name: r.name, id: r.id }, installation: { id: r.installation } };
+  const sender = { login: 'maintainer', type: 'User' };
+  const payload = text ? { ...origin, action: 'created', sender, issue: { number }, comment: { id: 91, user: sender, body: text } }
+    : { ...origin, action: 'labeled', sender, label: { name: 'devbot' }, issue: { number, title: 'Start', state: 'open', body: 'Build it.' } };
+  const event = takeEvent(text ? 'issue_comment' : 'issues', payload, engine.config, id);
+  assert.ok(event);
+  assert.equal(engine.store.accept(id, event, Date.now() - 1000), 'accepted');
+};
+
+test('every worker route checks ID and token; a valid other instance cannot read, claim, bind, block or publish', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gh = new FakeGitHub();
+  const engine = new Engine(store, both, gh);
+  const { post, at } = await api(t, engine);
+  for (const route of ['config', 'next', 'report'] as const) {
+    for (const [id, token] of [['', workerSecret], ['unknown', workerSecret], ['openchamber', secondToken],
+      ['second', workerSecret], ['openchamber', signedSecret]]) {
+      const res = await post(route, id, token, {}, revisionFor('openchamber'));
+      assert.equal(res.status, 401);
+      assert.deepEqual(await res.json(), { error: 'worker-unauthorized' });
+    }
+  }
+  assert.equal((await fetch(`${at}/worker/next`, { method: 'POST' })).status, 404);
+  for (const instance of ['openchamber', 'second']) {
+    const res = await post('config', instance, tokenFor(instance));
+    assert.equal(res.status, 200);
+    const raw = await res.text();
+    for (const secret of [workerSecret, secondToken, signedSecret, 'appId', 'installation', 'actors']) assert.ok(!raw.includes(secret));
+    const snapshot = JSON.parse(raw);
+    assert.equal(snapshot.instance, instance);
+    assert.deepEqual(snapshot.repositories.map((r: { name: string }) => r.name),
+      [instance === 'openchamber' ? 'orion/rocket' : 'orion/moon.base']);
+  }
+  const token = (instance: string) => tokenFor(instance);
+  const next = async (id: string) => (await (await post('next', id, token(id), {}, revisionFor(id))).json()).job as Job | null;
+  take(engine, 7);
+  await engine.tick();
+  assert.equal((await post('next', 'openchamber', workerSecret, {}, revisionFor('second'))).status, 409);
+  assert.equal(store.get('orion/rocket:7')?.stage, 'queued');
+  assert.equal(await next('second'), null);
+  const first = await next('openchamber');
+  assert.equal(first?.repo, 'orion/rocket');
+  take(engine, 8, 1);
+  await engine.tick();
+  const another = await next('second');
+  assert.equal(another?.repo, 'orion/moon.base');
+  assert.equal((await next('openchamber'))?.id, first!.id);
+  const report = async (instance: string, value: Report, status: 'accepted' | 'stale') => {
+    const response = await post('report', instance, token(instance), value, revisionFor(instance));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { status });
+  };
+  const reports: Report[] = [
+    { id: first!.id, kind: 'dispatch' },
+    { id: first!.id, kind: 'bound', session: 'ses_scoped', worktree: '/lan/scoped' },
+    { id: first!.id, kind: 'question', question: 'Which seat should the cabin use?' },
+  ];
+  assert.equal((await post('report', 'openchamber', workerSecret, reports[0], revisionFor('second'))).status, 409);
+  assert.equal(store.get('orion/rocket:7')?.dispatchRecorded, undefined);
+  for (const value of reports.slice(0, 2)) { await report('second', value, 'stale'); await report('openchamber', value, 'accepted'); }
+  await report('second', reports[2], 'stale');
+  await report('second', { id: first!.id, kind: 'blocked', reason: 'agent-blocked' }, 'stale');
+  await report('second', { id: first!.id, kind: 'ready', expected: first!.expected, changes: initialChanges }, 'stale');
+  assert.equal(store.get('orion/rocket:7')?.stage, 'running');
+  assert.ok(!gh.writes.includes('commit'));
+  await report('openchamber', { id: first!.id, kind: 'ready', expected: first!.expected, changes: initialChanges }, 'accepted');
+  await report('openchamber', { id: another!.id, kind: 'dispatch' }, 'stale');
+  await report('second', { id: another!.id, kind: 'dispatch' }, 'accepted');
+  await report('second', { id: another!.id, kind: 'blocked', reason: 'agent-blocked' }, 'accepted');
+  await engine.tick();
+  assert.equal(store.get('orion/rocket:7')?.stage, 'published');
+  assert.equal(store.get('orion/moon.base:8')?.stage, 'blocked');
+});
+
+test('reassignment/removal pauses pinned running and queued intake; restoring routes resumes original session and base', async (t) => {
+  const database = path.join(temp('routed-db', t), 'state.sqlite');
+  let store = new Store(database);
+  t.after(() => store.close());
+  const gh = new FakeGitHub();
+  let engine = new Engine(store, both, gh);
+  take(engine, 7);
+  await engine.tick();
+  const first = engine.next('openchamber')!;
+  assert.equal(engine.report('openchamber', { id: first.id, kind: 'dispatch' }), 'accepted');
+  assert.equal(engine.report('openchamber', { id: first.id, kind: 'bound', session: 'ses_original', worktree: '/lan/original' }), 'accepted');
+  take(engine, 8);
+  store.close();
+  store = new Store(database);
+  const changed = parseGatewayToml(two.replace('instance = "openchamber"', 'instance = "second"'), () => secondToken);
+  engine = new Engine(store, changed, gh);
+  assert.equal(engine.paused(), true);
+  for (const instance of ['openchamber', 'second']) {
+    assert.equal(engine.next(instance), null);
+    assert.equal(engine.report(instance, { id: first.id, kind: 'ready', expected: first.expected, changes: initialChanges }), 'stale');
+  }
+  take(engine, 7, 0, undefined, 'd-relabeled-while-reassigned');
+  await engine.tick();
+  assert.equal(store.get('orion/rocket:8'), undefined);
+  assert.equal(store.get('orion/rocket:7')?.session, 'ses_original');
+  assert.equal(engine.next('second'), null);
+  const removed = parseGatewayToml(two.replace(/\[repo.Orion.Rocket\][\s\S]*?(?=\[instances.second\])/, ''), () => secondToken);
+  assert.equal(new Engine(store, removed, gh).paused(), true);
+  const restored = parseGatewayToml(two.replace('id = 45', 'baseBranch = "staging"\nid = 45'), () => secondToken);
+  engine = new Engine(store, restored, gh);
+  assert.equal(engine.paused(), false);
+  assert.equal(engine.next('openchamber')?.knownSession, 'ses_original');
+  assert.equal(engine.report('openchamber', { id: first.id, kind: 'question', question: 'Which material should the cabin use?' }), 'accepted');
+  take(engine, 7, 0, `@my-devbot answer ${first.id} Use pine.`, 'd-answer');
+  await engine.tick(); // old, correctly pinned issue 8 is processed first
+  await engine.tick();
+  const answer = engine.next('openchamber')!;
+  assert.equal(answer.kind, 'answer');
+  assert.equal(answer.session, 'ses_original');
+  assert.equal(answer.base, 'main');
+  assert.equal(answer.route, first.route);
+});
+
+test('a removed runtime route cannot publish its pending result or block another instance from publishing', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gh = new FakeGitHub();
+  const ready = (engine: Engine, instance: string) => {
+    const job = engine.next(instance)!;
+    assert.equal(engine.report(instance, { id: job.id, kind: 'dispatch' }), 'accepted');
+    assert.equal(engine.report(instance, { id: job.id, kind: 'bound', session: `ses_${instance}`, worktree: `/lan/${instance}` }), 'accepted');
+    assert.equal(engine.report(instance, { id: job.id, kind: 'ready', expected: job.expected, changes: initialChanges }), 'accepted');
+  };
+  const engine = new Engine(store, both, gh);
+  take(engine, 7);
+  await engine.tick();
+  ready(engine, 'openchamber');
+  const changed = parseGatewayToml(two.replace('/lan/rocket', '/lan/new-rocket'), () => secondToken);
+  const during = new Engine(store, changed, gh);
+  await during.tick();
+  assert.equal(store.get('orion/rocket:7')?.stage, 'publishing');
+  assert.ok(!gh.writes.includes('commit'));
+  take(during, 8, 1);
+  await during.tick();
+  ready(during, 'second');
+  await during.tick();
+  assert.equal(store.get('orion/moon.base:8')?.stage, 'published');
+  assert.equal(store.get('orion/rocket:7')?.stage, 'publishing');
+  await engine.tick();
+  assert.equal(store.get('orion/rocket:7')?.stage, 'published');
+});
+
+test('LAN refresh fails closed on outage/stale snapshot; real scoped routes resume the same locally bound session', async (t) => {
+  const dir = temp('remote-lan', t);
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gh = new FakeGitHub();
+  const engine = new Engine(store, config, gh);
+  const { at } = await api(t, engine);
+  const bootstrap = { ...scope, token: workerSecret };
+  const bindings = new SessionBindings(dir, bootstrap);
+  let offline = false;
+  let calls = 0;
+  const gateway = new RemoteGateway(bootstrap, bindings, (input, init) => {
+    calls++;
+    assert.equal(init?.redirect, 'error');
+    return offline ? Promise.reject(Error('offline')) : fetch(String(input).replace(scope.gateway, at), init);
+  });
+  const worktree = '/lan/worktree';
+  let starts = 0;
+  let sends = 0;
+  let prompt = '';
+  const session = 'ses_original';
+  const host = {
+    async start(input: { prompt: string }) { starts++; prompt = input.prompt; return { sessionId: session, directory: worktree }; },
+    async send(id: string, text: string) { assert.equal(id, session); sends++; prompt = text; return { sent: true as const }; },
+    async status() { return { status: 'idle' as const }; },
+    async lastReply() {
+      const turn = /turn ([a-f0-9-]+)/.exec(prompt)![1];
+      return { reply: sends ? `DEVBOT_OUTCOME {"turn":"${turn}","state":"ready"}`
+        : `DEVBOT_OUTCOME {"turn":"${turn}","state":"question","question":"Which cabin should I use?"}` };
+    },
+  };
+  const work = { async prepare() { return worktree; }, async verifyAndValidate() { return initialChanges; } };
+  take(engine, 7);
+  await engine.tick();
+  const journal = new FileJournal(dir, bootstrap);
+  const first = await gateway.refresh();
+  await new Runner(journal, gateway, host, work, first).tick();
+  const turn = store.get('orion/rocket:7')!;
+  assert.equal(turn.stage, 'question');
+  assert.equal(turn.session, session);
+  take(engine, 7, 0, `@my-devbot answer ${turn.job.id} Use pine.`, 'answer-after-outage');
+  await engine.tick();
+  offline = true;
+  await assert.rejects(gateway.refresh(), /offline/);
+  const before = calls;
+  await assert.rejects(gateway.next(), /gateway-config-unavailable/);
+  assert.equal(calls, before);
+  assert.equal(sends, 0);
+  assert.equal(store.get('orion/rocket:7')?.stage, 'queued');
+  offline = false;
+  const current = await gateway.refresh();
+  const offered = (await gateway.next())!;
+  assert.ok(bindings.matches(offered, session, worktree));
+  assert.ok(!bindings.matches(offered, 'ses_other', worktree));
+  const changedScope = new SessionBindings(dir, { ...scope, instance: 'other' });
+  assert.equal(changedScope.has(offered), true);
+  assert.equal(changedScope.matches(offered, session, worktree), false);
+  const hostile = new RemoteGateway(bootstrap, bindings, async (input, init) => String(input).endsWith('/next')
+    ? Response.json({ job: { ...offered, session: 'ses_unowned' } })
+    : fetch(String(input).replace(scope.gateway, at), init));
+  await hostile.refresh();
+  await assert.rejects(hostile.next(), /local-session-binding-unavailable/);
+  await new Runner(journal, gateway, host, work, current).tick();
+  await engine.tick();
+  assert.equal(store.get('orion/rocket:7')?.stage, 'published');
+  assert.deepEqual([starts, sends], [1, 1]);
+});
+
+test('old unowned database/journal fail closed; new active journal carries scope but no token', (t) => {
+  const dir = temp('state-schema', t);
+  const filename = path.join(dir, 'legacy.sqlite');
+  const old = new DatabaseSync(filename);
+  old.exec(`CREATE TABLE tasks (key TEXT PRIMARY KEY, repo TEXT NOT NULL, pull INTEGER, stage TEXT NOT NULL,
+    due INTEGER NOT NULL, updated INTEGER NOT NULL, data TEXT NOT NULL);
+    INSERT INTO tasks VALUES ('x','orion/rocket',NULL,'running',0,0,'{}')`);
+  old.close();
+  assert.throws(() => new Store(filename), /unowned or unsupported state/);
+  const journal = new FileJournal(dir, { ...scope, token: workerSecret } as typeof scope);
+  const activeFile = path.join(dir, 'active-turn.json');
+  writeFileSync(activeFile, '{"mode":"active"}', { mode: 0o600 });
+  assert.throws(() => journal.read(), /unreadable/);
+  journal.write({
+    job: { id: '8fd6de40-4da8-4b2f-8ddb-06a76b104c7e', route: repo.route, repo: repo.name,
+      issue: 7, branch: 'devbot/issue-7', base: 'main', rootSha: 'a'.repeat(40), expected: 'a'.repeat(40),
+      pull: null, session: null, worktree: null, kind: 'start', clean: true, text: 'fixture' },
+    mode: 'new', session: null, worktree: null, bound: false, dispatched: 0,
+  });
+  assert.ok(journal.read());
+  assert.ok(!readFileSync(activeFile, 'utf8').includes(workerSecret));
+  assert.throws(() => new FileJournal(dir, { ...scope, instance: 'other' }).read(), /unreadable/);
+});

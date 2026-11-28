@@ -1,0 +1,26 @@
+# Replace all example IDs with the GitHub App's current IDs.
+appId = 123456
+botLogin = "my-devbot[bot]"
+
+[instances.openchamber]
+id = "openchamber" # Optional; if supplied it must match the table name.
+token = "REPLACE_WITH_A_GENERATED_32_BYTE_BASE64URL_TOKEN"
+# Alternatively omit token and mount this file as a Compose secret:
+# tokenFile = "/run/secrets/instance_openchamber"
+model = "provider-id/model-id"
+agent = "devbot-builder"
+pollSeconds = 5
+turnMinutes = 45
+
+[repo.dParikesit.devbot]
+remote = "dParikesit/devbot"
+local = "/mnt/opencode/DerauLabs/devbot"
+instance = "openchamber"
+id = 123456789
+installation = 12345678
+label = "devbot"
+actors = ["maintainer-example"]
+# baseBranch = "staging" # Omit to resolve the GitHub default branch at intake.
+worktreeRoot = "default"
+sshIdentity = "deploy-key" # For a private SSH origin; use "none" for public HTTPS.
+validator = "node"

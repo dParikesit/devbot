@@ -13,6 +13,7 @@ export type Task = {
   turnCount: number; created: number; updated: number; dispatchRecorded?: true; publication?: Publication;
 };
 export type Outbox = { id: string; key: string; content: string; created: number; attempts: number };
+export class StoreVersionError extends Error {}
 
 export class Store {
   readonly db: DatabaseSync;
@@ -31,6 +32,21 @@ export class Store {
       CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, task_key TEXT NOT NULL, content TEXT NOT NULL, created INTEGER NOT NULL, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0);
       CREATE INDEX IF NOT EXISTS outbox_due ON outbox(done,due);
     `);
+    try {
+      this.atomic(() => {
+        const version = this.db.prepare('PRAGMA user_version').get()?.user_version;
+        if (version === 1) return;
+        if (version !== 0 || this.db.prepare('SELECT 1 FROM tasks LIMIT 1').get()
+          || this.db.prepare('SELECT 1 FROM inbox WHERE done=0 LIMIT 1').get()
+          || this.db.prepare('SELECT 1 FROM outbox WHERE done=0 LIMIT 1').get()) {
+          throw new StoreVersionError('gateway database version has unowned or unsupported state');
+        }
+        this.db.exec('PRAGMA user_version = 1');
+      });
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
   close() { this.db.close(); }
   atomic<T>(fn: () => T): T {
@@ -57,8 +73,9 @@ export class Store {
       return 'accepted';
     });
   }
-  incoming(now: number) {
-    const row = this.db.prepare('SELECT data,attempts FROM inbox WHERE done=0 AND due<=? ORDER BY due,rowid LIMIT 1').get(now);
+  incoming(now: number, routes: string) {
+    const row = this.db.prepare(`SELECT data,attempts FROM inbox WHERE done=0 AND due<=?
+      AND json_extract(data,'$.route') IN (SELECT value FROM json_each(?)) ORDER BY due,rowid LIMIT 1`).get(now, routes);
     return row && { event: JSON.parse(String(row.data)) as Intake, attempts: Number(row.attempts) };
   }
   settleIncoming(id: string, attempts: number, due: number, done: boolean) {
@@ -72,11 +89,19 @@ export class Store {
   byPull(repo: string, pull: number): Task | undefined {
     return this.task(this.db.prepare('SELECT data FROM tasks WHERE repo=? AND pull=?').get(repo, pull));
   }
-  first(stage: Task['stage'], now = Number.MAX_SAFE_INTEGER): Task | undefined {
-    return this.task(this.db.prepare('SELECT data FROM tasks WHERE stage=? AND due<=? ORDER BY due,updated,key LIMIT 1').get(stage, now));
+  first(stage: Task['stage'], routes: string, now = Number.MAX_SAFE_INTEGER): Task | undefined {
+    return this.task(this.db.prepare(`SELECT data FROM tasks WHERE stage=? AND due<=?
+      AND json_extract(data,'$.job.route') IN (SELECT value FROM json_each(?)) ORDER BY due,updated,key LIMIT 1`).get(stage, now, routes));
   }
-  pending(): number {
-    return Number(this.db.prepare("SELECT count(*) AS n FROM tasks WHERE stage IN ('queued','running','publishing')").get()?.n);
+  pending(routes: string): number {
+    return Number(this.db.prepare(`SELECT count(*) AS n FROM tasks WHERE stage IN ('queued','running','publishing')
+      AND json_extract(data,'$.job.route') IN (SELECT value FROM json_each(?))`).get(routes)?.n);
+  }
+  paused(routes: string): boolean {
+    return !!(this.db.prepare(`SELECT 1 FROM tasks WHERE COALESCE(json_extract(data,'$.job.route'),'')
+      NOT IN (SELECT value FROM json_each(?)) LIMIT 1`).get(routes)
+      || this.db.prepare(`SELECT 1 FROM inbox WHERE done=0 AND COALESCE(json_extract(data,'$.route'),'')
+      NOT IN (SELECT value FROM json_each(?)) LIMIT 1`).get(routes));
   }
   private task(row: Record<string, unknown> | undefined): Task | undefined {
     return row && JSON.parse(String(row.data)) as Task;
@@ -91,8 +116,11 @@ export class Store {
     this.db.prepare('INSERT OR IGNORE INTO outbox(id,task_key,content,created,due) VALUES (?,?,?,?,?)')
       .run(id, task.key, content, now, now);
   }
-  outgoing(now: number): Outbox | undefined {
-    const r = this.db.prepare('SELECT id,task_key,content,created,attempts FROM outbox WHERE done=0 AND due<=? ORDER BY due,rowid LIMIT 1').get(now);
+  outgoing(now: number, routes: string): Outbox | undefined {
+    const r = this.db.prepare(`SELECT outbox.id,task_key,content,created,attempts FROM outbox
+      JOIN tasks ON tasks.key=outbox.task_key WHERE done=0 AND outbox.due<=?
+      AND json_extract(tasks.data,'$.job.route') IN (SELECT value FROM json_each(?))
+      ORDER BY outbox.due,outbox.rowid LIMIT 1`).get(now, routes);
     return r && { id: String(r.id), key: String(r.task_key), content: String(r.content), created: Number(r.created), attempts: Number(r.attempts) };
   }
   settleOutgoing(id: string, attempts: number, due: number, done: boolean) {

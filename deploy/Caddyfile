@@ -1,5 +1,5 @@
 {$DEVBOT_DOMAIN} {
-	@devbot path /github/webhook /worker/next /worker/report /healthz
+	@devbot path /github/webhook /worker/v1/config /worker/v1/next /worker/v1/report /healthz
 	handle @devbot {
 		request_body {
 			max_size 3MB
