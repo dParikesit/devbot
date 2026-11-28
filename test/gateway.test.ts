@@ -7,7 +7,7 @@ import type { TestContext } from 'node:test';
 import type { AddressInfo } from 'node:net';
 import type { Job, Report } from '../src/common.ts';
 import { Engine as ScopedEngine } from '../src/gateway/engine.ts';
-import { GitHubApp, GitHubError, IssueStatusError } from '../src/gateway/github.ts';
+import { GitHubApp, GitHubError, IssueStatusError, ProjectStatusError } from '../src/gateway/github.ts';
 import type { Pull } from '../src/gateway/github.ts';
 import { Store } from '../src/gateway/store.ts';
 import { gatewayServer } from '../src/gateway/http.ts';
@@ -753,7 +753,7 @@ test('App uses signed JWT and a per-repository installation token with explicitl
   assert.equal(tokenCalls, 1);
 });
 
-test('native status follows queue, binding and verified PR across clarification and revision', async (t) => {
+test('native and Project status follow queue, binding and verified PR across clarification and revision', async (t) => {
   const store = new Store(':memory:');
   t.after(() => store.close());
   const gh = new FakeGitHub();
@@ -806,6 +806,7 @@ test('native status follows queue, binding and verified PR across clarification 
   await engine.tick();
   await engine.tickIssueEffects();
   assert.deepEqual(gh.statuses.at(-1), [repo.name, 7, 'inReview']);
+  assert.deepEqual(gh.projectStatuses, gh.statuses);
   assert.equal(gh.pullMap.size, 1);
   assert.equal(gh.issues.get(7), true);
 });
@@ -825,6 +826,7 @@ test('status retries survive restart; an old in-flight read cannot regress revie
   intake(engine, 'issues', tag(), 'status-restart');
   await engine.tick();
   await engine.tickIssueEffects();
+  assert.deepEqual(gh.projectStatuses, [[repo.name, 7, 'todo']], 'native retry does not hold the Project update');
   store.close();
   store = new Store(database);
   engine = create();
@@ -856,7 +858,7 @@ test('status retries survive restart; an old in-flight read cannot regress revie
   engine = create();
   await engine.tickIssueEffects();
   assert.deepEqual(gh.statuses, [[repo.name, 7, 'inReview']]);
-  assert.equal(store.db.prepare('SELECT count(*) AS n FROM issue_status').get()?.n, 1);
+  assert.equal(store.db.prepare("SELECT count(*) AS n FROM status_writes WHERE target='issue'").get()?.n, 1);
 });
 
 test('default and staging issues close only for an authorized, verified merge and never on replay', async (t) => {
@@ -922,6 +924,7 @@ test('default and staging issues close only for an authorized, verified merge an
     await engine.tickIssueEffects();
     assert.equal(gh.issues.get(7), true);
     assert.equal(gh.writes.filter((x) => x === 'close-7').length, 1);
+    assert.deepEqual(gh.projectStatuses.filter(([, , status]) => status === 'done'), [[repo.name, 7, 'done']]);
   });
 });
 
@@ -953,6 +956,7 @@ test('rapid merge during ambiguous creation is reconciled, and transient closure
   gh.closeError = true;
   await engine.tickIssueEffects();
   assert.deepEqual(gh.statuses, [], 'do not write an open status after finding a merge');
+  assert.deepEqual(gh.projectStatuses, [], 'Done must wait for closure to succeed');
   assert.equal(gh.issues.get(7), true);
   store.close();
   store = new Store(database);
@@ -962,6 +966,7 @@ test('rapid merge during ambiguous creation is reconciled, and transient closure
   await engine.tickIssueEffects();
   assert.equal(gh.issues.get(7), false);
   assert.equal(gh.writes.filter((w) => w === 'create-pull').length, 1);
+  assert.deepEqual(gh.projectStatuses, [[repo.name, 7, 'done']]);
 });
 
 test('a merge cancels an in-flight review intent before its mutation and serializes closing', async (t) => {
@@ -996,6 +1001,49 @@ test('a merge cancels an in-flight review intent before its mutation and seriali
   await engine.tickIssueEffects();
   assert.equal(gh.issues.get(7), false);
   assert.deepEqual(gh.statuses, []);
+});
+
+test('Project retries are independent of native preview and completed closure, survive restart, and respect throttling', async (t) => {
+  const db = path.join(temp('project-retries', t), 'gateway.sqlite');
+  let store = new Store(db);
+  t.after(() => store.close());
+  const gh = new FakeGitHub(), time = clock(), notes: string[] = [];
+  const make = () => new Engine(store, config, gh, time.now, (message) => notes.push(message));
+  let engine = make();
+  let projectAttempts = 0, limited = false;
+  const projectWrite = gh.setProjectStatus.bind(gh);
+  gh.setIssueStatus = async () => 'preview-unavailable';
+  gh.setProjectStatus = async (...args) => {
+    projectAttempts++;
+    if (limited) throw new ProjectStatusError('project-update-failed', 5, new GitHubError(429, 40_000));
+    return projectWrite(...args);
+  };
+  intake(engine, 'issues', tag(), 'project-start');
+  await engine.tick();
+  await engine.tickIssueEffects();
+  assert.deepEqual(gh.projectStatuses, [[repo.name, 7, 'todo']]);
+  assert.ok(notes.some((n) => n.includes('issue status') && n.includes('preview unavailable')));
+  quickReady(engine, (await engine.next())!);
+  await engine.tick();
+  const merged = { ...gh.pullMap.get(100)!, merged: true, open: false };
+  gh.pullMap.set(100, merged);
+  intake(engine, 'pull_request', mergedHook(merged), 'close-despite-project-failure');
+  await engine.tick();
+  limited = true;
+  await engine.tickIssueEffects();
+  assert.equal(gh.issues.get(7), false);
+  assert.deepEqual(notes.at(-1), 'project status orion/rocket:7 done: project-update-failed (project #5): GitHub HTTP 429');
+  store.close();
+  store = new Store(db);
+  engine = make();
+  limited = false;
+  time.progress(39_999);
+  await engine.tickIssueEffects();
+  assert.equal(projectAttempts, 2);
+  time.progress(1);
+  await engine.tickIssueEffects();
+  assert.deepEqual(gh.projectStatuses, [[repo.name, 7, 'todo'], [repo.name, 7, 'done']]);
+  assert.equal(gh.writes.filter((w) => w === 'close-7').length, 1);
 });
 
 test('native status wire uses exact documented names, existing scope, and never knowingly reopens', async () => {

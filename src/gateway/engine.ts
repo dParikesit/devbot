@@ -2,15 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { blockedReasons, boundedText, branchFor, issueUrl, prUrl } from '../common.ts';
 import type { BlockReason, Job, Report } from '../common.ts';
 import type { GatewayConfig, Repository } from './config.ts';
-import { GitHubError, IssueStatusError } from './github.ts';
+import { GitHubError, IssueStatusError, ProjectStatusError } from './github.ts';
 import type { GitHub, Pull } from './github.ts';
 import type { Store, Task } from './store.ts';
 import type { Intake } from './webhook.ts';
 
 const maxAttempts = 8;
 const retryDelay = (attempts: number) => Math.min(300_000, 2_000 * (2 ** Math.min(8, attempts - 1)));
-const apiDelay = (error: unknown) => error instanceof GitHubError ? error.retryAfter : 0;
+const apiDelay = (error: unknown) => {
+  const cause = error instanceof ProjectStatusError ? error.cause : error;
+  return cause instanceof GitHubError ? cause.retryAfter : 0;
+};
 const apiProblem = (error: unknown) => error instanceof GitHubError ? `GitHub HTTP ${error.status}`
+  : error instanceof ProjectStatusError ? `${error.message}${error.cause instanceof GitHubError ? `: GitHub HTTP ${error.cause.status}` : ''}`
   : error instanceof IssueStatusError ? error.code : 'request-failed';
 const retryExplanation = (error: unknown) => {
   if (error instanceof QueueFull) return 'The Devbot queue is full. Try again when more turns have finished.';
@@ -470,12 +474,13 @@ export class Engine {
     try {
       const merge = this.store.mergeCheck(this.now(), this.routes);
       if (merge) await this.tickMerge(merge);
-      else await this.tickStatus();
+      else await this.tickStatus('issue');
+      await this.tickStatus('project');
     } finally { this.updatingIssue = false; }
   }
 
-  private async tickStatus() {
-    const item = this.store.statusWrite(this.now(), this.routes);
+  private async tickStatus(target: 'issue' | 'project') {
+    const item = this.store.statusWrite(target, this.now(), this.routes);
     if (!item) return;
     const task = this.store.get(item.key);
     const repo = task && this.repoFor(task);
@@ -483,7 +488,9 @@ export class Engine {
     const current = () => this.store.currentStatus(item);
     try {
       // One lane serializes mutations. The adapter checks current again just before sending a mutation.
-      const result = await this.gh.setIssueStatus(repo, task.issue, item.status, current);
+      const result = item.target === 'issue'
+        ? await this.gh.setIssueStatus(repo, task.issue, item.status, current)
+        : await this.gh.setProjectStatus(repo, task.issue, item.status, current);
       if (current() && result !== 'superseded') {
         if (result === 'preview-unavailable') this.note(`issue status ${task.key}: preview unavailable (not applied)`);
         this.store.settleStatus(item, item.attempts, this.now(), true);
@@ -492,10 +499,10 @@ export class Engine {
       if (current()) {
         const attempts = item.attempts + 1;
         const exhausted = attempts >= maxAttempts;
-        this.note(`issue status ${task.key} ${item.status}: ${apiProblem(error)}${exhausted ? ' (retries exhausted)' : ''}`);
+        this.note(`${target} status ${task.key} ${item.status}: ${apiProblem(error)}${exhausted ? ' (retries exhausted)' : ''}`);
         this.store.atomic(() => {
           this.store.settleStatus(item, attempts, this.now() + Math.max(retryDelay(attempts), apiDelay(error)), exhausted);
-          if (exhausted) this.post(task, 'status-update-failed',
+          if (exhausted && target === 'issue') this.post(task, 'status-update-failed',
             `Devbot could not update GitHub Issue Status. This does not stop publication. ${retryExplanation(error)}`);
         });
       }
@@ -528,7 +535,7 @@ export class Engine {
       const issue = await this.gh.issue(repo, live.issue);
       if (!issue) throw new Error('issue-unavailable');
       if (issue.open) await this.gh.closeIssue(repo, live.issue);
-      this.store.settleMerge(item, item.attempts, this.now(), true);
+      this.store.completeMerge(item, this.now());
     } catch (error) {
       const attempts = Math.min(item.attempts + 1, maxAttempts);
       const retry = attempts < maxAttempts ? retryDelay(attempts) : 3_600_000;

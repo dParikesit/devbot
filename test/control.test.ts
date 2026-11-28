@@ -56,6 +56,9 @@ test('TOML loads inline and file token, case-insensitive names, literal dotted r
   const sample = readFileSync('deploy/gateway.example.toml', 'utf8').replace('REPLACE_WITH_A_GENERATED_32_BYTE_BASE64URL_TOKEN', workerSecret);
   assert.equal(parseGatewayToml(sample).repositories[0].name, 'dparikesit/devbot');
   const installed = parsed.instances.get('openchamber')!.snapshot;
+  const withProjectToken = parseGatewayToml(`${configToml}\nprojectTokenFile = "/run/secrets/project_rocket"`);
+  assert.equal(withProjectToken.repositories[0].projectTokenFile, '/run/secrets/project_rocket');
+  assert.deepEqual(withProjectToken.instances.get('openchamber')!.snapshot, installed, 'Project credentials are gateway-only and do not change routes');
   assert.deepEqual(selectionOf(installed), { model: 'test/model', agent: 'devbot-builder' });
   // Byte-for-byte route compatibility for an explicit devbot-builder installation.
   const mapping = { local: '/lan/rocket', worktreeRoot: 'default', sshIdentity: 'none' };
@@ -89,6 +92,7 @@ test('TOML rejects weak/duplicate secrets, identity mismatch, unsafe mappings an
     two.replace('tokenFile = "/run/secrets/instance_second"', `token = "${workerSecret}"`),
     two.replace('tokenFile = "/run/secrets/instance_second"', `token = "${secondToken}"\ntokenFile = "/run/secrets/instance_second"`),
     two.replace('instance_second', 'webhook_secret'),
+    `${configToml}\nprojectTokenFile = "/run/secrets/app_private_key"`,
     configToml.replace(workerSecret, 'A'.repeat(43)),
     configToml.replace(workerSecret, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ'),
     configToml.replace('id = "openchamber"', 'id = "different"'),
@@ -117,6 +121,23 @@ test('TOML rejects weak/duplicate secrets, identity mismatch, unsafe mappings an
   assert.throws(() => parseGatewayToml(two, () => { throw Error('unredacted token path'); }), {
     message: 'invalid gateway TOML or instance token file',
   });
+});
+
+test('v2 migration preserves native status retries and queues only unfinished transitions for Projects', (t) => {
+  const database = path.join(temp('v2-status', t), 'gateway.sqlite');
+  let store = new Store(database);
+  store.db.exec(`DROP TABLE status_writes;
+    CREATE TABLE issue_status (task_key TEXT PRIMARY KEY, generation TEXT, status TEXT, due INTEGER, attempts INTEGER, done INTEGER);
+    INSERT INTO issue_status VALUES ('a','turn:todo','todo',100,4,0),('b','turn:review','inReview',50,2,1);
+    PRAGMA user_version=2;`);
+  store.close();
+  store = new Store(database);
+  t.after(() => store.close());
+  assert.deepEqual(store.db.prepare('SELECT * FROM status_writes ORDER BY task_key,target').all().map((r) => ({ ...r })), [
+    { task_key: 'a', target: 'issue', generation: 'turn:todo', status: 'todo', due: 100, attempts: 4, done: 0 },
+    { task_key: 'a', target: 'project', generation: 'turn:todo', status: 'todo', due: 100, attempts: 0, done: 0 },
+    { task_key: 'b', target: 'issue', generation: 'turn:review', status: 'inReview', due: 50, attempts: 2, done: 1 },
+  ]);
 });
 
 const signedSecret = 'synthetic-only-webhook-secret';
@@ -229,12 +250,12 @@ test('reassignment/removal pauses pinned running and queued intake; restoring ro
   const bindings = new SessionBindings(legacyLan, scope);
   bindings.record({ ...first, route: oldRoute }, 'ses_original', '/lan/original');
   // Recreate the pre-upgrade SQLite shape while keeping its task, inbox, outbox and delivery rows.
-  store.db.exec('DROP TABLE issue_status; DROP TABLE merge_checks; ALTER TABLE outbox DROP COLUMN target; PRAGMA user_version=1');
+  store.db.exec('DROP TABLE status_writes; DROP TABLE merge_checks; ALTER TABLE outbox DROP COLUMN target; PRAGMA user_version=1');
   const history = ['tasks', 'inbox', 'outbox', 'deliveries'].map((table) =>
     store.db.prepare(`SELECT ${table === 'outbox' ? 'id,task_key,content,created,due,attempts,done' : '*'} FROM ${table} ORDER BY rowid`).all());
   store.close();
   store = new Store(database);
-  assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 2);
+  assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 3);
   assert.deepEqual(['tasks', 'inbox', 'outbox', 'deliveries'].map((table) =>
     store.db.prepare(`SELECT ${table === 'outbox' ? 'id,task_key,content,created,due,attempts,done' : '*'} FROM ${table} ORDER BY rowid`).all()), history);
   for (const changedRuntime of [two.replace('agent = "devbot-builder"\n', ''), two.replace('test/model', 'test/replacement')]) {

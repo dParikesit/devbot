@@ -11,6 +11,7 @@ const repoFields = {
   label: z.string().trim().min(1).max(50),
   baseBranch: baseBranch.optional(),
   actors: z.array(login.transform((v) => v.toLowerCase())).min(1).max(100).optional(),
+  projectTokenFile: z.string().regex(/^\/run\/secrets\/project_[A-Za-z0-9][A-Za-z0-9_-]{0,100}$/).optional(),
 };
 const repoTable = z.strictObject({
   remote: repoName, instance: instanceId, ...repoFields, ...mappingFields,
@@ -51,7 +52,7 @@ export function parseGatewayToml(raw: string, readToken = (file: string) => read
     for (const [owner, entries] of Object.entries(config.repo)) {
       for (const [repo, entry] of Object.entries(entries)) {
         const name = repoName.parse(`${owner}/${repo}`);
-        const { remote, instance, id, installation, label, baseBranch, actors, ...mapping } = entry;
+        const { remote, instance, id, installation, label, baseBranch, actors, projectTokenFile, ...mapping } = entry;
         const target = instances.get(instance);
         if (!target || name !== remote || names.has(name) || ids.has(id) || names.size >= 50) throw new Error();
         names.add(name);
@@ -61,7 +62,7 @@ export function parseGatewayToml(raw: string, readToken = (file: string) => read
         const route = digest([1, config.appId, config.botLogin, name, id, installation, instance,
           { ...mapping, validator: 'node' }, model, agent, turnMinutes]);
         target.snapshot.repositories.push({ name, route, ...mapping });
-        repositories.push({ name, id, installation, label, baseBranch, actors, instance, route });
+        repositories.push({ name, id, installation, label, baseBranch, actors, projectTokenFile, instance, route });
       }
     }
     if (!instances.size || !repositories.length) throw new Error();

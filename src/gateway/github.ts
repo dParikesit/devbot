@@ -1,4 +1,5 @@
 import { createHash, sign } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { KeyObject } from 'node:crypto';
 import type { Change } from '../common.ts';
 import { baseBranch, positiveId, sha } from '../common.ts';
@@ -16,6 +17,8 @@ const issueStatuses = {
   inReview: { name: 'In review', category: 'started' },
 } as const;
 export type IssueStatus = keyof typeof issueStatuses;
+export type ProjectStatus = IssueStatus | 'done';
+const projectOptions: Record<ProjectStatus, string> = { todo: 'Ready', inProgress: 'In progress', inReview: 'In review', done: 'Done' };
 export type IssueStatusResult = 'applied' | 'superseded' | 'closed' | 'preview-unavailable';
 type IssueResponse = { number: number; state: string; pull_request?: unknown; status?: {
   id?: number; name?: string; category?: string;
@@ -36,6 +39,7 @@ export interface GitHub {
   comment(repo: Repository, issue: number, marker: string, message: string, since: number): Promise<void>;
   closeIssue(repo: Repository, issue: number): Promise<void>;
   setIssueStatus(repo: Repository, issue: number, status: IssueStatus, current: () => boolean): Promise<IssueStatusResult>;
+  setProjectStatus(repo: Repository, issue: number, status: ProjectStatus, current: () => boolean): Promise<void>;
 }
 
 // Never include the remote response, URLs, request headers or model text in errors/logs.
@@ -45,6 +49,33 @@ export class GitHubError extends Error {
 export class IssueStatusError extends Error {
   constructor(readonly code: 'issue-unavailable' | 'status-not-applied') { super(code); }
 }
+export class ProjectStatusError extends Error {
+  constructor(code: 'project-token-unavailable' | 'project-items-unavailable' | 'status-field-unavailable' | 'status-option-unavailable'
+    | 'project-update-failed', project?: number, cause?: unknown) {
+    super(`${code}${positiveId.safeParse(project).success ? ` (project #${project})` : ''}`, { cause });
+  }
+}
+
+type GraphResult<T> = { data?: T; errors?: { type?: string }[] };
+function graphError(result: GraphResult<unknown>) {
+  if (result.errors?.some((e) => e?.type === 'RATE_LIMITED')) return new GitHubError(429, 60_000);
+  if (result.errors?.some((e) => e?.type === 'FORBIDDEN' || e?.type === 'UNAUTHORIZED')) return new GitHubError(403);
+  if (result.errors?.length) return new GitHubError(409);
+}
+const linkedProjectsQuery = `query($owner:String!,$repo:String!,$issue:Int!,$after:String) {
+  repository(owner:$owner,name:$repo) { databaseId issue(number:$issue) { number state stateReason(enableDuplicate:true)
+    projectItems(first:50,after:$after,includeArchived:true) { pageInfo { hasNextPage endCursor } nodes {
+      id fieldValueByName(name:"Status") { ... on ProjectV2ItemFieldSingleSelectValue { optionId } }
+      project { id number field(name:"Status") { ... on ProjectV2SingleSelectField { id options { id name } } } }
+    } }
+  } }
+}`;
+type ProjectItem = {
+  id: string; fieldValueByName: { optionId?: string } | null;
+  project: { id: string; number: number; field: { id?: string; options?: { id: string; name: string }[] } | null };
+};
+type ProjectPage = { repository?: { databaseId: number; issue?: { number: number; state: string; stateReason: string | null;
+  projectItems?: { nodes: (ProjectItem | null)[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } } } } };
 
 export function appJwt(appId: number, key: KeyObject, now = Date.now()): string {
   const encode = (x: unknown) => Buffer.from(JSON.stringify(x)).toString('base64url');
@@ -80,11 +111,13 @@ function normalizePull(p: PullResponse): Pull {
 
 export class GitHubApp implements GitHub {
   private tokens = new Map<number, { value: string; expires: number }>();
+  private projectTokens = new Map<number, { value: string; expires: number }>();
   constructor(
     readonly appId: number,
     private readonly key: KeyObject,
     private readonly botLogin: string,
     private readonly send: typeof fetch = fetch,
+    private readonly readProjectToken = (file: string) => readFileSync(file, 'utf8'),
   ) {}
 
   private async request<T>(path: string, token: string, method = 'GET', data?: unknown, missing = false): Promise<T> {
@@ -109,16 +142,25 @@ export class GitHubApp implements GitHub {
     return await response.json() as T;
   }
 
-  private async token(repo: Repository): Promise<string> {
-    const cached = this.tokens.get(repo.id);
+  private async token(repo: Repository, projects = false): Promise<string> {
+    if (projects && repo.projectTokenFile) {
+      try {
+        const value = this.readProjectToken(repo.projectTokenFile).trim();
+        if (/^\S+$/.test(value)) return value;
+      } catch { /* Only the optional Project operation depends on this file. */ }
+      throw new ProjectStatusError('project-token-unavailable');
+    }
+    const cache = projects ? this.projectTokens : this.tokens;
+    const cached = cache.get(repo.id);
     if (cached && cached.expires > Date.now() + 120_000) return cached.value;
     const result = await this.request<{ token: string; expires_at: string }>(
       `/app/installations/${repo.installation}/access_tokens`, appJwt(this.appId, this.key), 'POST',
-      { repository_ids: [repo.id], permissions: { contents: 'write', issues: 'write', pull_requests: 'write' } },
+      { repository_ids: [repo.id], permissions: projects ? { issues: 'read', organization_projects: 'write' }
+        : { contents: 'write', issues: 'write', pull_requests: 'write' } },
     );
     const expires = Date.parse(result.expires_at);
     if (typeof result.token !== 'string' || !Number.isFinite(expires)) throw new GitHubError(502);
-    this.tokens.set(repo.id, { value: result.token, expires });
+    cache.set(repo.id, { value: result.token, expires });
     return result.token;
   }
 
@@ -196,9 +238,9 @@ export class GitHubApp implements GitHub {
           variables: { input },
         },
       );
-      if (r.errors?.some((error) => error?.type === 'RATE_LIMITED')) throw new GitHubError(429, 60_000);
-      if (r.errors?.some((error) => error?.type === 'FORBIDDEN' || error?.type === 'UNAUTHORIZED')) throw new GitHubError(403);
-      if (r.errors?.length || !sha.safeParse(r.data?.createCommitOnBranch?.commit?.oid).success) throw new GitHubError(409);
+      const error = graphError(r);
+      if (error) throw error;
+      if (!sha.safeParse(r.data?.createCommitOnBranch?.commit?.oid).success) throw new GitHubError(409);
     } catch (error) {
       if (error instanceof GitHubError && error.status === 401) this.tokens.delete(repo.id);
       throw error;
@@ -285,5 +327,68 @@ export class GitHubApp implements GitHub {
       if (error instanceof GitHubError && error.status === 401) this.tokens.delete(repo.id);
       throw error;
     }
+  }
+
+  async setProjectStatus(repo: Repository, issue: number, status: ProjectStatus, current: () => boolean): Promise<void> {
+    const [owner, name] = repo.name.split('/');
+    let token: string;
+    try { token = await this.token(repo, true); }
+    catch (error) { throw new ProjectStatusError('project-token-unavailable', undefined, error); }
+    const graph = async <T>(query: string, variables: object) => {
+      try { return await this.request<GraphResult<T>>('/graphql', token, 'POST', { query, variables }); }
+      catch (error) {
+        if (error instanceof GitHubError && error.status === 401) this.projectTokens.delete(repo.id);
+        throw error;
+      }
+    };
+    let after: string | null = null;
+    const cursors = new Set<string>();
+    let failure: ProjectStatusError | undefined;
+    while (current()) {
+      const page: GraphResult<ProjectPage> = await graph(linkedProjectsQuery, { owner, repo: name, issue, after });
+      const problem = graphError(page);
+      const result = page.data?.repository?.issue;
+      if (!result || page.data?.repository?.databaseId !== repo.id || result.number !== issue || !['OPEN', 'CLOSED'].includes(result.state)) {
+        throw new ProjectStatusError('project-items-unavailable', undefined, problem);
+      }
+      if (status === 'done' ? result.state !== 'CLOSED' || result.stateReason !== 'COMPLETED' : result.state !== 'OPEN') return;
+      const items = result.projectItems;
+      if (!Array.isArray(items?.nodes) || typeof items.pageInfo?.hasNextPage !== 'boolean' || problem?.status === 429) {
+        throw new ProjectStatusError('project-items-unavailable', undefined, problem);
+      }
+      // A partial GraphQL result or a denied item must not prevent updates to readable siblings or later pages.
+      if (problem) failure ??= new ProjectStatusError('project-items-unavailable', undefined, problem);
+      for (const item of items.nodes) {
+        if (!current()) return;
+        const project = item?.project;
+        if (!item?.id || !project?.id) { failure ??= new ProjectStatusError('project-items-unavailable'); continue; }
+        const field = project.field;
+        if (!field?.id || !Array.isArray(field.options)) {
+          failure ??= new ProjectStatusError('status-field-unavailable', project.number);
+          continue;
+        }
+        const option = field.options.find((o) => o?.name === projectOptions[status]);
+        if (!option?.id) { failure ??= new ProjectStatusError('status-option-unavailable', project.number); continue; }
+        if (item.fieldValueByName?.optionId === option.id) continue;
+        try {
+          const update = await graph<{ updateProjectV2ItemFieldValue?: { projectV2Item?: { id?: string } } }>(
+            `mutation($input:UpdateProjectV2ItemFieldValueInput!) { updateProjectV2ItemFieldValue(input:$input) { projectV2Item { id } } }`,
+            { input: { projectId: project.id, itemId: item.id, fieldId: field.id, value: { singleSelectOptionId: option.id } } },
+          );
+          const error = graphError(update);
+          if (error) throw error;
+          if (update.data?.updateProjectV2ItemFieldValue?.projectV2Item?.id !== item.id) throw new GitHubError(502);
+        } catch (error) {
+          const failed = new ProjectStatusError('project-update-failed', project.number, error);
+          if (error instanceof GitHubError && (error.retryAfter || error.status === 429 || error.status === 401)) throw failed;
+          failure ??= failed;
+        }
+      }
+      if (!items.pageInfo.hasNextPage) break;
+      after = items.pageInfo.endCursor;
+      if (!after || cursors.has(after)) throw new ProjectStatusError('project-items-unavailable');
+      cursors.add(after);
+    }
+    if (failure && current()) throw failure;
   }
 }

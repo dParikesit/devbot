@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import type { Change } from '../src/common.ts';
 import { parseGatewayToml } from '../src/gateway/config.ts';
-import type { GitHub, IssueStatus, IssueStatusResult, Pull } from '../src/gateway/github.ts';
+import type { GitHub, IssueStatus, IssueStatusResult, ProjectStatus, Pull } from '../src/gateway/github.ts';
 import type { Repository } from '../src/gateway/config.ts';
 
 export const rootSha = 'a'.repeat(40);
@@ -52,6 +52,7 @@ export class FakeGitHub implements GitHub {
   commentError = false;
   pullTitles = new Map<number, string>();
   statuses: [string, number, IssueStatus][] = [];
+  projectStatuses: [string, number, ProjectStatus][] = [];
   async permission(_repo: Repository, actor: string) {
     return { write: actor === 'maintainer' || actor === 'writer', maintain: actor === 'maintainer' };
   }
@@ -109,5 +110,8 @@ export class FakeGitHub implements GitHub {
     if (this.issues.get(issue) !== true) return 'closed';
     this.statuses.push([repo.name, issue, status]);
     return 'applied';
+  }
+  async setProjectStatus(repo: Repository, issue: number, status: ProjectStatus, current: () => boolean) {
+    if (current() && this.issues.get(issue) === (status !== 'done')) this.projectStatuses.push([repo.name, issue, status]);
   }
 }
