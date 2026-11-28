@@ -1,46 +1,220 @@
 # Devbot
 
-Devbot turns an authorized GitHub issue into one persistent OpenChamber session and one reviewable PR. It uses a GitHub App gateway on a public VPS and a background extension on an existing private OpenChamber server. The worker dials the gateway over HTTPS; the VPS never calls the LAN and neither OpenChamber nor OpenCode needs a public API.
+Apply a label to a GitHub issue to start one persistent OpenChamber session in a dedicated worktree. Devbot validates the changes, opens a PR for human review, and closes the issue after verifying the PR. A revision continues the same session and updates the same PR. Devbot does not merge.
 
-## Behavior
+**What runs where:** GitHub sends signed webhooks to the **VPS gateway**. The **LAN worker**, running in your existing OpenChamber, polls the gateway over HTTPS and works in your existing clone. The VPS never connects to the LAN. Keep OpenChamber and OpenCode private.
 
-1. A repo **maintainer or admin** applies the configured label to an open issue. The gateway verifies the GitHub signature, installation and repo IDs, label and current actor permissions, then queues the issue durably. An optional `actors` list further restricts all actions.
-2. The LAN worker opens a named Devbot session in a dedicated `devbot/issue-<number>` git worktree. The issue URL appears in its prompt. The gateway posts queued, started, clarification, validation, blocked and publication messages on the issue; it does not relay tool logs or a transcript.
-3. To answer, copy the turn ID from the issue notice. To request a revision, comment on the issue (open or closed) or on the tracked PR. Write access or higher is required. The mention must start the comment; the optional `[bot]` suffix is accepted.
+## Setup: from an empty installation to the first PR
 
-   ```text
-   @my-devbot answer <turn-id> Use the existing API.
-   @my-devbot revise Add a test for the empty state.
-   @my-devbot retry
+The examples use `dParikesit/devbot`, `devbot.homelab.dparikesit.com`, an App slug of `my-devbot`, and a LAN instance ID of `openchamber`. Replace the example IDs, App slug, path and model with your own. Try the whole flow on a disposable repository before enabling a real one.
+
+**Before you begin**
+
+- **GitHub:** You need permission to register a GitHub App and to install it on the target repository, or someone who can approve the installation. Install only on repositories you trust.
+- **VPS:** Have a Devbot checkout, Docker Engine and Compose, OpenSSL, working DNS and an existing HTTPS reverse proxy. Compose runs only the gateway; it does not manage TLS. Keep persistent disk space for SQLite.
+- **LAN:** Have an authenticated OpenChamber **2.8.1** server on dedicated low-privilege Linux, a Devbot checkout to build the extension, Node 24/npm, Git, a trusted OpenCode provider, and the sandbox prerequisites in step 4. Use OpenSSH for private clones. Both hosts need synchronized clocks.
+
+### 1. VPS — generate the webhook secret
+
+Run VPS commands from the Devbot checkout root. Keep live files untracked. Generate the secret once; do not overwrite it on an existing installation.
+
+```sh
+(
+  umask 077
+  mkdir -p deploy/secrets
+  set -C
+  openssl rand -hex 32 > deploy/secrets/webhook-secret
+)
+```
+
+Use a private editor or secret manager to copy that value into GitHub in step 2. It is **not** the LAN instance token.
+
+### 2. GitHub — register the App and generate its PEM
+
+Go to **Settings → Developer settings → GitHub Apps → New GitHub App** (use the organization's settings for an org-owned App).
+
+| Registration field | Set it to |
+| --- | --- |
+| GitHub App name | A unique name, e.g. `my-devbot` if available |
+| Homepage URL | `https://github.com/dParikesit/devbot` or another appropriate project or owner URL |
+| Webhook | **Active**; URL `https://devbot.homelab.dparikesit.com/github/webhook`; secret from step 1; **Enable SSL verification** |
+| User authorization / setup | No OAuth: leave callback and setup URLs blank; leave **Request user authorization (OAuth) during installation** and **Enable Device Flow** unchecked |
+| Repository permissions | **Contents**, **Issues**, **Pull requests**: **Read & write**. **Metadata**: **Read-only** (implicit). Leave everything else at **No access**; no Workflows write, Actions write, Secrets, Administration, account or organization permissions. |
+| Subscribe to events | **Issues** and **Issue comment**. A regular conversation comment on a PR is an **Issue comment**. Optional: **Pull request review** for submitted review bodies and **Pull request review comment** for inline comments. No **Pull request** lifecycle subscription is needed. |
+| Where can this GitHub App be installed? | **Only on this account** unless a different account needs to install it. See [other owners and organizations](#other-owners-and-organizations). |
+
+After creating the App, note its **App ID** and slug. Under **Private keys**, click **Generate a private key** and download the PEM. Transfer it securely to the **VPS**, for example as `$HOME/devbot-app.private-key.pem`, and install it from the VPS checkout root:
+
+```sh
+test -e deploy/secrets/app-private-key.pem ||
+  install -m 0600 "$HOME/devbot-app.private-key.pem" deploy/secrets/app-private-key.pem
+```
+
+Keep the PEM and webhook secret off the LAN. The PEM lets the gateway authenticate as the App and mint installation tokens; the webhook secret lets it verify GitHub's signature. Protect any extra copies.
+
+### 3. GitHub — install the App, collect IDs and create the trigger label
+
+In the App settings, choose **Install App → Install → Only select repositories**, and select the target repo. In that repo, create the label `devbot` (or use another label and match it in TOML). If the repo restricts PR creation, allow the App to open PRs. Keep required reviews and branch protections; if using rulesets, allow App commits only in the reserved `devbot/*` branch namespace.
+
+Three different numbers go in `deploy/gateway.toml`:
+
+| TOML field | Where to get it |
+| --- | --- |
+| `appId` | **App ID** on the App's settings page, not its Client ID |
+| `repo.dParikesit.devbot.id` | `gh api repos/dParikesit/devbot --jq '.id'` from a workstation authenticated to GitHub with access to the repo |
+| `repo.dParikesit.devbot.installation` | Open **Installed GitHub Apps → Configure** for this App on the target account. The final number in `https://github.com/settings/installations/<installation-id>` (personal) or `https://github.com/organizations/<org>/settings/installations/<installation-id>` (org) is the installation ID. |
+
+### 4. LAN — prepare the clone, restricted agent and validator
+
+1. Add the existing repo clone as an OpenChamber project. Use a normal full clone with exactly one `origin` pointing to the mapped GitHub repo. Run `git -C /mnt/opencode/DerauLabs/devbot rev-parse --show-toplevel` **in the OpenChamber service's filesystem** (inside its container if applicable). The canonical, absolute checkout path is the TOML `local` value; it must not be a symlink or overlap the private service data directory. OpenCode must see the same clone and worktree paths. Devbot updates Git refs and worktree metadata without switching the original clone's branch or rewriting its index or files. For a public HTTPS clone use `sshIdentity = "none"`; for a private clone [set up a read-only deploy key](#private-clones).
+2. Enable OpenChamber authentication and limit it to trusted operators. Install the [restricted agent and policy sample](deploy/opencode.devbot.example.jsonc) in operator-owned [managed OpenCode V2 configuration](https://opencode.ai/docs/config#locations), e.g. `/etc/opencode/opencode.jsonc` on the LAN host. Merge it into any existing managed configuration, replace `provider-id` with your approved provider ID, and configure that provider's trusted endpoint and account on the LAN. Disable auto-approval. Do not fall back to `build` or let repository config broaden the restrictions.
+3. Provision the trusted validator at `/usr/local/libexec/devbot-validate-node` in the worker's filesystem. With the [example wrapper](deploy/devbot-validate-node), prebuild and pin the trusted local image with GNU `timeout`, Node/npm and test dependencies; it runs `npm test` without network access or `npm install`. Give the service UID access only to its dedicated **rootless** Docker socket at `/run/user/<service-uid>/docker.sock`, or use an equivalent operator-provisioned sandbox. Never give it the host's root-equivalent Docker socket. Once configured, install the wrapper from the LAN Devbot checkout:
+
+   ```sh
+   sudo install -D -o root -g root -m 0755 deploy/devbot-validate-node /usr/local/libexec/devbot-validate-node
    ```
 
-   `answer` only acts on that exact pending clarification. `revise` continues the saved session after publication or a recoverable block. `retry` only retries an exhausted publication of the *same validated changes*. Commands on an unrelated thread, edited comments, bot events, stale question IDs, unauthorized actors and repos are ignored. Issue/PR conversation comments, submitted review bodies and new inline PR comments are supported; PR reviews are optional subscriptions.
-4. The worker requires the turn's exact structured result, a nonempty verified file diff and success from a configured independent validator on the exact candidate bytes. The gateway uses GitHub's compare-and-set `createCommitOnBranch` mutation, then confirms the commit and PR, posts the PR link, and explicitly closes the original issue only after a fresh check of the open PR/head. Revisions update that PR's head branch and do not close the issue again. Devbot never merges or force-pushes. A mismatched, missing, closed or merged PR is not replaced; an unexpected branch move stops publication.
+   The wrapper and its parent directories must be trusted and not symlinks. The validator receives only a disposable snapshot with no `.git` or inherited credentials; missing, failed or slow validation prevents publishing. Prefer operator-owned acceptance tests if repository-controlled tests aren't sufficient.
 
-## VPS: GitHub App and gateway
+### 5. VPS — write the repo mapping and generate the instance token
 
-Use Node 24 and npm for development/build, with built-in `node:sqlite` on the gateway. Production Compose runs one Node process behind Caddy. Use persistent storage for SQLite and keep NTP/time synchronization working on both hosts.
+From the VPS checkout root, copy the [sample TOML](deploy/gateway.example.toml) if `deploy/gateway.toml` doesn't exist. For a new instance, generate a distinct token from 32 random bytes (unpadded Base64 URL):
 
-1. Create a GitHub App installed only on selected repositories. Set its webhook URL to `https://<gateway-host>/github/webhook`, with SSL verification enabled. Give it **Contents**, **Issues** and **Pull requests** read/write and **Metadata** read (implicit). Do **not** grant **Workflows** write, Actions write, Secrets, Administration, or organization-wide permissions. Subscribe to **Issues**, **Issue comment**, and optionally **Pull request review** / **Pull request review comment**. Allow this App to create PRs if the repo has a restrictive creation policy. Keep branch rules and human merge/review requirements; allow App commits only to the reserved bot branch namespace if using rulesets.
-2. Copy [`deploy/gateway.example.toml`](deploy/gateway.example.toml) to **`deploy/gateway.toml` on the VPS**. Keep the existing App ID, bot login (`<app-slug>[bot]`), numeric repo and installation IDs, trigger label, and optional `actors` allowlist. Create the trigger label in each repo if it does not already exist. Determine IDs from GitHub App settings, the installation URL and repo metadata/webhook delivery details; they are not derived from paths. `local` is the path **inside the LAN service's filesystem**, not a VPS mount. Add an instance table for each independently operated OpenChamber server, and assign each repo to exactly one instance.
-3. Generate **32 independent random bytes per instance**, encoded as unpadded Base64 URL (e.g. `node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("base64url")+"\n")'`; redirect to a private destination or generate in your secret manager). Put the generated value in `token` and enter the same value in that instance's Devbot panel. Never reuse tokens; placeholders, obvious weak values and duplicates are rejected. Keep TOML untracked, never copy it to the LAN, and protect it like a secret if it contains inline tokens. Put the App PEM in `deploy/secrets/app-private-key.pem` and the GitHub webhook secret in `deploy/secrets/webhook-secret`. Keep all files readable only by the operator and gateway container user (UID 1000 in the supplied image; file-backed Compose secrets use host file permissions). The PEM and webhook secret are never sent to a worker.
-4. Copy `deploy/.env.example` to `deploy/.env`, point public DNS at the VPS, and allow 80/443 for Caddy and certificate issuance. Do not expose gateway container port 8080. From this project directory, the operator can start it with:
+```sh
+test -e deploy/gateway.toml ||
+  install -m 0600 deploy/gateway.example.toml deploy/gateway.toml
+(
+  umask 077
+  set -C
+  openssl rand -base64 32 | tr '/+' '_-' | tr -d '=' > deploy/secrets/instance-openchamber.bootstrap
+)
+```
 
-   ```bash
-   docker compose --env-file deploy/.env -f deploy/compose.yaml up -d --build
-   ```
+Edit `deploy/gateway.toml` privately. Replace the placeholder IDs with step 3's values and `REPLACE_WITH_GENERATED_TOKEN` with the token you just generated. Use this same token in the LAN panel in step 7; never reuse it for another instance or as the webhook secret. Keep it in a secret manager if you need to enter it later; remove the temporary bootstrap file once no longer needed.
 
-   `/healthz` only verifies process availability. Consider an ingress allowlist for `/worker/v1/*` if the LAN's public egress IP is stable. The bare Node service uses `DEVBOT_GATEWAY_CONFIG`, `DEVBOT_DB`, `HOST` (loopback by default), `PORT` (8080), `DEVBOT_GITHUB_PRIVATE_KEY_FILE`, `DEVBOT_WEBHOOK_SECRET_FILE` (the last two also accept the equivalent environment values without `_FILE`). No global worker token env var is used.
-5. Back up SQLite with the SQLite online backup API or a consistent snapshot including WAL; do not copy just the live `.sqlite` file. Back up before upgrades and do not run multiple gateway replicas against the same database.
+```toml
+appId = 123456
+botLogin = "my-devbot[bot]"
 
-### Gateway TOML fields
+[instances.openchamber]
+token = "REPLACE_WITH_GENERATED_TOKEN"
+model = "openai/gpt-6.2-sol-ultrafast" # Example only; use a model available on your LAN server.
+agent = "devbot-builder"
+pollSeconds = 5
+turnMinutes = 45
 
-- `[instances.openchamber]`: instance IDs are lowercase and case-sensitive; if `id` is omitted it is inferred from the table. Set `model = "provider-id/model-id"` to a model available in that LAN OpenCode. The extension accepts only `agent = "devbot-builder"` (default); no remote tool/permission config. Optional `pollSeconds` is 3–60 (default 5); `turnMinutes` is 3–120 (default 45).
-- `[repo.dParikesit.devbot]`: `remote = "dParikesit/devbot"` must match that table's owner/repo, ignoring case. Use a quoted TOML segment for a repo containing a dot, e.g. `[repo.example.'service.dev']`. Repo names and allowlisted GitHub logins are matched case-insensitively; LAN paths, Git refs and token values are not lowercased. `instance`, `local`, numeric `id`, numeric `installation` and `label` are required. The optional `actors` list restricts, but never grants, GitHub actions.
-- Worktrees live in `<service-data>/worktrees/<worktreeRoot>/`, where `worktreeRoot` is a single safe lowercase name (default `"default"`), not an absolute path. `sshIdentity` is `"none"` (default) or `"deploy-key"`; `validator` is always `"node"` (default). The VPS cannot choose a key path, program, shell command, image, executable arguments, or arbitrary agent ID.
-- `baseBranch = "staging"` is optional. Otherwise Devbot reads the **GitHub default** branch at intake. Devbot fetches the selected remote branch and pins the branch and resolved commit for the issue and its revisions, even if `baseBranch` later changes. No local `staging` checkout or silent fallback. If the named branch is missing at intake, correct it and reapply the label. Devbot explicitly closes the issue after verifying the open PR, including PRs targeting a nondefault branch.
+[repo.dParikesit.devbot]
+remote = "dParikesit/devbot"
+id = 123456789
+installation = 12345678
+instance = "openchamber"
+label = "devbot"
+local = "/mnt/opencode/DerauLabs/devbot"
+worktreeRoot = "devbot"
+sshIdentity = "none"
+validator = "node"
+# baseBranch = "staging"
+# actors = ["dparikesit"]
+```
 
-**File-backed tokens:** For an instance, replace `token` with `tokenFile = "/run/secrets/instance_openchamber"` and add `instance_openchamber` to the gateway's Compose `secrets` list plus this top-level secret. Use a distinct mount and generated value for each instance. Exactly one of `token` and `tokenFile` is required. File paths must be `/run/secrets/instance_<name>`.
+- `remote` must match the table's owner/repo (case-insensitive); quote any TOML segment containing a dot, e.g. `[repo.example."service.dev"]`. Each repo maps to exactly one instance. The instance table name is the case-sensitive lowercase ID; no separate `id` field is needed in that table.
+- `local` is the **LAN** path from step 4, not a VPS mount. `worktreeRoot` is a short lowercase bucket name, not a path (default `default`); actual worktrees are under `<service-data>/worktrees/<bucket>/`. Only `validator = "node"` and `agent = "devbot-builder"` are accepted.
+- Leave `baseBranch` unset to use the **GitHub default branch**, not the LAN checkout's branch. Set it to an existing remote branch (e.g. `staging`) to override. Devbot pins the selected branch and resolved commit at intake; it does not retarget existing issues when settings change.
+- `actors` optionally restricts who can trigger **any** Devbot action; it never grants GitHub access. A maintainer/admin must apply the label; replies and revisions require write access or higher. Omit `actors` to rely on those GitHub roles alone.
+- `pollSeconds` controls how often the LAN worker checks the gateway (3–60, default 5); GitHub still sends events by webhook. `turnMinutes` is the worker's deadline for reconciling one dispatched turn (3–120, default 45, including downtime); it **does not abort** a running OpenChamber turn. Inspect the session locally if a turn times out.
+
+Keep the TOML, App PEM and webhook secret private and readable by the gateway's mapped user (container UID `1000` by default; file-backed Compose secrets use host permissions). Don't loosen permissions to make mounts work. Do not copy the TOML to the LAN.
+
+### 6. VPS — configure the existing HTTPS proxy and start the gateway
+
+Point public DNS `A` (and `AAAA` only if the VPS serves IPv6) for `devbot.homelab.dparikesit.com` at the VPS. Configure that virtual host on your existing proxy with a trusted TLS certificate and renewal. Allow public TCP 443 to the proxy; use port 80 only if needed for redirects or certificate validation. Do not open port 8080 publicly.
+
+For a proxy running on the VPS host, use the HTTP upstream `http://127.0.0.1:8080`. Compose publishes gateway port 8080 only to host loopback; `HOST=0.0.0.0` is the listener **inside** the container, not a host bind. Use Docker Engine 28 or later for loopback-only publishing; older versions can expose localhost-published ports to the same L2 network. For a proxy in a container, use the [same Docker network without a host port](#containerized-reverse-proxy).
+
+Forward only these exact paths and methods, without redirects, path rewrites or added query strings:
+
+| Method and path | Gateway request-body cap |
+| --- | ---: |
+| `GET /healthz` | No body needed |
+| `POST /github/webhook` | 1,048,576 bytes |
+| `POST /worker/v1/config` | 1,024 bytes |
+| `POST /worker/v1/next` | 1,024 bytes |
+| `POST /worker/v1/report` | 3,000,000 bytes |
+
+If the proxy uses a single body cap, allow at least **3,000,000 bytes**. Preserve `X-Hub-Signature-256`, `X-GitHub-Delivery` and `X-GitHub-Event` and the **exact webhook body bytes**. The gateway checks the HMAC before parsing GitHub's JSON; don't decode and re-encode the body. Preserve `Authorization`, `X-Devbot-Instance` and `X-Devbot-Config` for worker requests. Do not log credentials or request bodies. If the LAN has a stable public egress IP, consider an ingress allowlist on the worker routes.
+
+From the VPS checkout root (no `deploy/.env` required):
+
+```sh
+docker compose -f deploy/compose.yaml up -d --build
+docker compose -f deploy/compose.yaml ps
+docker compose -f deploy/compose.yaml logs --tail=100 gateway
+curl -fsS https://devbot.homelab.dparikesit.com/healthz
+```
+
+Once the gateway is ready, `/healthz` should return `{"ok":true}`. That confirms reachability and process availability, **not** GitHub App access or LAN credentials. In GitHub's App settings, use **Advanced → Recent deliveries** to inspect delivery or redeliver a failed signed request now that the gateway is up.
+
+### 7. LAN — install Devbot and verify the connection
+
+From the LAN Devbot checkout:
+
+```sh
+npm ci
+npm run build:extension
+realpath dist/extension
+```
+
+In OpenChamber **Settings → Extensions**, add the absolute path printed above as seen by the OpenChamber server. Approve the service, session control and transcript capabilities. The extension does not request permission to answer approval prompts or forms.
+
+In the **Devbot** panel enter only:
+
+| Panel field | Example |
+| --- | --- |
+| HTTPS gateway URL | `https://devbot.homelab.dparikesit.com` (origin only, no path prefix) |
+| Instance ID | `openchamber` |
+| Instance token | The value from step 5 |
+
+Click **Verify and save**. This authenticates to the worker config endpoint and verifies the returned instance configuration; unlike `/healthz`, it checks the token. It does not exercise a Git fetch, validate or publish a PR. The token is masked and not returned to the panel; no LAN repo-mapping file, App secrets or deployment paths go in these fields. The worker runs without an open panel.
+
+### 8. GitHub — smoke-test a label, reply and revision
+
+1. In the disposable repo, open a small issue asking for a one-line docs change. To exercise clarification, explicitly ask Devbot to get your choice of wording before editing. As a **maintainer/admin** allowed by `actors`, apply the configured `devbot` label. Look for the queued/started comments and one OpenChamber session in a `devbot/issue-<number>` worktree branch.
+2. If Devbot posts a clarification, copy its exact turn ID and post a new issue comment starting with `@my-devbot answer <turn-id> Use the wording "Devbot smoke test."`. Replace `my-devbot` and `<turn-id>`. Success means the same session resumes, validation passes, and Devbot links one open PR and closes the issue. Check the PR targets your chosen base. Review it normally; Devbot does not merge.
+3. On the tracked PR's Conversation tab, post `@my-devbot revise Change the wording to "Devbot smoke test passed."` as a user with at least write access. Devbot should update the same PR and reuse the same session. You can also request a revision on the original issue, even if it is closed.
+
+In the smoke test, verify that the session uses the intended model, `devbot-builder` and the managed policy on **start and continuation**. Commands must start the comment; the optional `[bot]` suffix is accepted. Edited comments, unrelated threads, bot events and stale turn IDs are ignored. `@my-devbot retry` retries only an exhausted publication of **the same validated changes**; it does not start a new turn.
+
+## Optional setups
+
+### Containerized reverse proxy
+
+Attach your existing proxy and the gateway to the same private Docker network. Use `http://gateway:8080` as the upstream, not `localhost` in the proxy container, and don't publish any gateway port. For example, provision a dedicated external network named `devbot-proxy`, attach the proxy to it, and create this local `deploy/compose.proxy.yaml`:
+
+```yaml
+services:
+  gateway:
+    ports: !reset []
+    networks: [devbot-proxy]
+networks:
+  devbot-proxy:
+    external: true
+```
+
+Use `docker compose -f deploy/compose.yaml -f deploy/compose.proxy.yaml up -d --build` and the same two `-f` flags for `ps`, `logs`, and recreation. `!reset []` removes the inherited host port mapping; an ordinary empty `ports` list in an override does not.
+
+### Other owners and organizations
+
+A private App (**Only on this account**) can be installed only on its owning account; that is separate from whether the repo itself is public or private. For other accounts, register an App owned by the target organization or make your App publicly installable (**Any account**) and ask the target account's authorized installer to approve it for selected repos. Being a contributor does not grant installation or trigger rights. A publicly installable App is not a wildcard: Devbot accepts only repositories explicitly mapped by name, numeric repo ID and installation ID, each with a trusted LAN checkout. One gateway is configured for one App identity.
+
+### Private clones
+
+Use an SSH `origin` matching the mapped repo, e.g. `git@github.com:dParikesit/devbot.git`, and set `sshIdentity = "deploy-key"`. On GitHub, add the SSH **public** key under the repository's **Settings → Deploy keys** without write access. On the LAN, install the corresponding private key at `<service-data>/ssh/dparikesit/devbot` (lowercase owner/repo, no extension), as a regular file owned by the OpenChamber service UID with mode `0600` and no symlinked parents. Pin GitHub's verified host key in that user's `known_hosts`. The worker fetches with this key; it does not use an SSH agent, credential helper or interactive prompt. The gateway publishes through the GitHub App, not with the deploy key.
+
+`<service-data>` is the `OPENCHAMBER_SERVICE_DATA_DIR` supplied by OpenChamber, normally `<OPENCHAMBER_DATA_DIR>/guest-data/devbot`.
+
+### File-backed instance tokens
+
+To keep the token out of the TOML, replace `token` with `tokenFile = "/run/secrets/instance_openchamber"` and add `instance_openchamber` to the gateway's Compose `secrets` list and the top-level secrets:
 
 ```yaml
 secrets:
@@ -48,49 +222,37 @@ secrets:
     file: ./secrets/instance-openchamber
 ```
 
-The worker API is `POST /worker/v1/config`, `/worker/v1/next`, `/worker/v1/report`, all using `X-Devbot-Instance` and `Authorization: Bearer <token>`. The config response contains only the caller's runtime and assigned repos; requests to next/report also require `X-Devbot-Config` equal to that snapshot's revision. Unknown or wrong credentials return `401`; outdated revisions return `409`; a valid credential reporting someone else's job ID receives the same `stale` status as an unknown/finished job without advancing anything. Caddy exposes only these versioned endpoints, webhook and health.
+Use exactly one of `token` and `tokenFile`, with a distinct generated token and mount for each instance.
 
-## LAN: use your existing clone
+## Troubleshooting
 
-1. Use a dedicated low-privilege Linux LAN instance of OpenChamber **2.8.1** (SDK pinned) with Git and, when applicable, OpenSSH. **Enable OpenChamber authentication** (UI password or required authenticated clients) and restrict access to trusted operators: the Devbot panel uses OpenChamber's access, not a second Devbot login. The service itself listens only on loopback with its OpenChamber service bearer. Do not expose either the LAN host or OpenCode to the VPS.
-2. Mount only trusted, intended clones and the private service data into the LAN host; OpenCode must see the same paths. Add the clone as an OpenChamber project. `local` must be a canonical absolute checkout-root path (no symlink), outside the private data directory. The worker verifies the single `origin` matches the canonical repo and rejects unsafe local Git configuration; it never searches by basename or uses paths from issue text. Fetch/worktree creation writes Git refs, objects and worktree metadata but never switches the original checkout's branch or rewrites its index or tracked files. Use a normal full clone and reserve `devbot/*`.
-3. Provision the V2 [`devbot-builder` agent and policy example](deploy/opencode.devbot.example.jsonc) in **operator-owned managed OpenCode config** (e.g. `/etc/opencode/opencode.jsonc` on a dedicated Linux host). Replace `provider-id` with the LAN-approved provider, configure/pin its trusted endpoint and account in managed config, and verify the effective policy and exact agent on start and continuation. Do not use `build` as a fallback. Disable automatic approvals and do not let project-local config, tools, plugins, formatters or providers change the effective restrictions. Do not enable repos until this is verified.
-4. Install a root-owned, non-symlink `/usr/local/libexec/devbot-validate-node` (mode `0755`, trusted path and parent directories). The extension passes only the disposable local snapshot path; no `.git`, inherited credentials or gateway arguments. The supplied [`deploy/devbot-validate-node`](deploy/devbot-validate-node) wrapper is a starting point: pin a trusted local image in the wrapper, preinstall Node/npm, GNU `timeout` and needed dependencies, and provision its explicit rootless Docker socket at `/run/user/<service-uid>/docker.sock` or configure a different dedicated sandbox in the local wrapper. Validation has no network or credential/socket mounts. Do not expose a root-equivalent host Docker socket to this account. Missing/failing/too-slow validation fails closed. The example runs `npm test`; use a fixed acceptance suite in the image when repo-controlled tests alone are insufficient.
-5. For public HTTPS `origin`, use `sshIdentity = "none"`. For a private clone, use a GitHub SSH `origin` and `sshIdentity = "deploy-key"`. Install a **read-only deploy key** for that repo at `<service-data>/ssh/<lowercase-owner>/<lowercase-repo>`, e.g. `ssh/dparikesit/devbot`, as a regular file owned by the OpenChamber service UID and mode `0600`, with no symlinked parents. Pin GitHub's verified host key in the service user's `known_hosts`. The worker cannot be given an arbitrary key path and does not inherit a credential helper, interactive prompt or SSH agent.
-6. Run `npm ci` and `npm run build:extension`. In **Settings → Extensions** on the LAN instance, add the **absolute server-local path** to `dist/extension`. Approve the service, session control and transcript capabilities; the extension never requests the ability to answer permissions/forms. Open **Devbot** in the rail, enter the **HTTPS gateway URL** (origin, no prefix), **Instance ID** (e.g. `openchamber`) and **Instance token**; click **Verify and save**. The connection is checked before saving. The token is masked, cleared on submit, never returned from the service and not put in browser storage. URL and ID may be shown again. If a save times out, reopen/read status before retrying; if a poll is in progress, try again shortly. After setup the worker keeps running without an open window.
+- **Gateway doesn't start or health fails:** check `docker compose -f deploy/compose.yaml logs --tail=100 gateway` (include the optional override if used), file ownership, TOML, secret mounts and the persistent volume. With the host proxy layout, compare `curl -fsS http://127.0.0.1:8080/healthz` on the VPS to the public HTTPS check; if only HTTPS fails, check DNS, TLS and proxy routing.
+- **Health works but the LAN panel can't verify:** check the exact HTTPS origin, all three `/worker/v1/` routes and forwarded auth headers, CA trust, the instance ID and its matching token. A `401` means bad credentials; `409` on next/report means a stale config revision. The panel requires the token on every save. If save times out, read the panel status before retrying.
+- **GitHub delivery fails or no job queues:** inspect the signed delivery in the App settings. A signature error suggests a wrong webhook secret or altered body; `413` means a payload exceeded a body cap. A `202` is not proof of a queued job: confirm the correct event, repo and installation IDs, label, actor permissions/allowlist and target branch. Redeliver failed requests after fixing their cause.
+- **Worktree or validation blocked:** check the repo is visible to the deployed UID at the exact path, the single `origin` and SSH key match, and the local Git configuration and validator are safe. For an undispatched `worktree-unavailable` issue, correct the setup and reapply the label if Devbot indicates no session was dispatched. Never delete the worktree or state to force a retry.
+- **Turn timed out or waits for permission:** check the saved session locally. Devbot never approves permissions, and native forms/pages are not exposed to GitHub. Resolve or dismiss the wait locally, then request a revision when the session is idle. A timeout or interrupted dispatch can leave a local turn running; the worker will not blindly start or send it again.
+- **Publication blocked:** inspect App permission, rulesets, availability and the PR/branch head. A missing, closed or merged PR isn't replaced, and an unexpected branch move stops publication. Use `retry` only when Devbot reports `publish-failed` and the cause is fixed.
 
-`<service-data>` means the host-supplied `OPENCHAMBER_SERVICE_DATA_DIR`, normally `<OPENCHAMBER_DATA_DIR>/guest-data/devbot`. The panel writes only `bootstrap-v1.json` (mode `0600`, plaintext to the service UID); **no LAN repo-mapping JSON** is required or read. The local `active-turn.json` and `sessions-v1/` records hold the journal and independently observed session bindings, not the instance token.
+## Upkeep, safety and upgrades
 
-## Changes, outages and migration
+- The gateway loads TOML and secrets at startup. After an edit, use `docker compose -f deploy/compose.yaml up -d --force-recreate gateway` (include the proxy override if used). After rotating an instance token, save the new token in its panel. Run one gateway and one worker per instance ID, with one dispatched turn at a time per instance. A failed or stale config fetch pauses worker activity rather than starting work on an unverified route. Change the panel's gateway URL or instance ID only while idle; changing them does not transfer sessions.
+- Keep the same Compose project name when replacing an older deployment so it reuses `gateway-data`. If retiring a previously bundled proxy, stop and remove **only** its old container at cutover; don't delete volumes or change live TOML and secrets for the proxy change. Back up SQLite with its online backup API or a consistent snapshot including WAL. Back up the private LAN service data and worktrees as well. Pause retains local data; **uninstall deletes service data, including its worktrees**.
+- Routing, runtime and session bindings are pinned for in-flight work. Config changes can pause old issues; restore their original route to resume. Do not move the session, change its selected agent, or manually edit/stage/commit in the worktree while Devbot is active. The local branch remains rooted at its starting commit; the validated commits are on the remote bot branch. Resume/revise does not adopt sessions by title or recreate a missing PR.
+- **Worktrees are not security sandboxes.** The VPS is a trusted routing administrator and sees candidate contents. Limit the LAN host's visible clones, data and providers. Same-UID code can read LAN credentials despite file permissions. `bootstrap-v1.json` holds the connection settings under `<service-data>` (mode `0600`); protect that directory, journal and backups. Only connect trusted repos and maintainers, and don't expose privileged CI secrets or artifacts to bot-branch code. The App never force-pushes or merges.
+- **Migrating from JSON:** stop intake and workers, and back up SQLite (including WAL), LAN data and worktrees. Translate old gateway metadata and LAN mappings into repo tables, move runtime settings to the instance table, and provision new instance tokens and the current worktree/key/validator paths. Rebuild the gateway, forward the v1 routes, update the extension in place, then bootstrap the panel. Legacy `config.json` and the shared worker token are no longer used. A pre-version SQLite DB auto-upgrades only with no task rows or pending inbox/outbox; legacy active LAN journals also fail closed. Don't use a fresh DB to take over previously mapped issues. Resolve or retire them with the old version/operator, and use the new installation on untouched issues.
 
-- **Gateway settings:** the gateway loads TOML and tokens at startup; recreate its container after an edit (especially if the bind-mounted file was replaced atomically). Recreate/reload Caddy when moving from the old unversioned routes. Each worker fetches a fresh scoped snapshot before each tick; it neither starts work nor reconciles while the gateway/config cannot be verified. An OpenChamber turn already sent may continue running locally. On recovery the worker reconciles its journal, never blindly starts or sends again; the turn deadline includes downtime.
-- **Token rotation:** update the VPS and restart it, then save all three values in the panel with the new token. Failed/partial saves keep the previous settings; the worker pauses on a rejected credential. Token or polling changes do not move jobs. The panel requires a fresh token input on *every* save. URL or instance ID cannot change while a local turn journal exists; restore its connection and finish or inspect the journal offline. Changing gateway or instance while idle does not transfer sessions. Do not point two LAN hosts at the same instance ID.
-- **Pinned routing:** work is pinned to its repo identity, App, instance, checkout, worktree bucket, verification policies and turn runtime at intake. If those change or the repo is removed, the old work (including queued webhook events, revisions and pending publication) is retained but not dispatched, revised or published through a new route. On startup the gateway logs a paused-state warning; a worker with a matching saved turn pauses locally if its original route is absent. Restore the original settings to resume it. A newly routed instance can handle other/newly labeled issues, but reapplying the label to an already mapped issue cannot move it or create another session. Plan moves when idle; a claim already acknowledged by the old gateway cannot be revoked retroactively. Handle deliberate moves of historical issues manually; do not delete SQLite rows, local bindings or worktrees to force a retry.
-- **From the previous JSON version:** stop intake/worker activity and back up SQLite (with its WAL), the LAN data and worktrees. Translate each old gateway metadata entry and old LAN mapping into its TOML repo table; move runtime to the instance table, replace ad-hoc worktree roots, key paths and validators with the conventions above, and use new generated tokens. Confirm private branch/repo access, rebuild the gateway, switch Caddy to the v1 routes and update the extension in place; then bootstrap in the panel. Legacy `config.json` and the shared worker token env/secret are not used. Keep old secret/config files offline only if required for rollback.
-- **Legacy state:** this is a pre-deployment change. Gateway SQLite `user_version=1` automatically upgrades only a pre-version DB with no task rows and no pending inbox/outbox. An unowned task or pending record makes startup fail closed. A legacy active LAN journal also fails closed; no old session is adopted by title or guessed instance. For a nonempty legacy environment, do not start a new DB against the same already-mapped issues: keep the backup and resolve or explicitly retire those issues with the old version/operator before starting the new installation on untouched issues. Missing/unreadable session bindings cause the worker to pause rather than act on gateway-supplied IDs. Pause retains data; **uninstall removes service data, including its worktrees**.
+## Development and verification
 
-## Trust, upkeep and recovery
+From the checkout root, with Node 24, npm, Docker Compose, Git and OpenSSL:
 
-- **Worktrees are not security sandboxes.** The VPS is a trusted routing administrator: it can select matching accessible clones, tasks and allowed model/runtime choices, and receives candidate file contents for publication. Limit what the dedicated LAN UID/container can see and what providers it can use. Only connect trusted repos and maintainers. Same-UID code can read LAN credentials and service state despite `0600`; managed policies and file modes do not isolate arbitrary code running as that UID. The instance token cannot mint a GitHub App token, but it can claim/report jobs assigned to the instance; rotate after suspected disclosure. Backups, provider requests, repo source and issue text are sensitive. Question syntax cannot prove that text contains no confidential material.
-- Devbot does not approve agent permissions. The agent requests GitHub clarification with a short one-line structured outcome. Native permission/form/page waits are intentionally local-only; if blocked, inspect the session in OpenChamber (no GitHub approval command), complete or dismiss the wait there, then request a revision only when it is idle. Do not move the session, change its selected agent or edit/stage/commit in its worktree during automation. SDK `send` reuses the session's selection and offers no explicit agent override. The LAN worktree's local branch stays rooted at its starting commit; its edited files are preserved, and the **remote** bot branch holds the published commits. A later `revise` uses the fetched PR head as its baseline and checks the working files agree before a new published revision.
-- OpenChamber session events are at-most-once; the extension journals relevant callback hints, but also polls SDK status and accepts only exact, nonce-correlated outcomes, never idle or a callback on its own. Only a fresh VPS claim acknowledgment authorizes an SDK start or send. An interruption in that claim handshake blocks the turn and lets other jobs run. If the SDK call may have happened, Devbot reconciles within the deadline without replaying it or using a prior reply. For an existing session, inspect the chat, then restate any undelivered answer or request in a fresh `revise` command. Reapply the label only if Devbot says no session was dispatched. If Devbot cannot identify an ambiguously created session, it blocks rather than create a second one. Pausing the extension retains config/journal; **uninstalling deletes service data**. No automatic recovery from losing both the VPS SQLite state and the LAN session state, automatic rebases, retargeting, title-based adoption, or replacement of missing sessions/PRs.
-- Publication retries are checkpointed and bounded, including unknown results of GitHub commit/PR requests. On `publish-failed`, confirm App permissions, availability and branch rules, then ask `@my-devbot retry`. For an unstarted `worktree-unavailable` blocker, correct the mapping/origin/credential and reapply the label; a previously dispatched session is never restarted from a label. Inspect a stale PR/branch manually; there is no force-push or automatic repair. Component outages or a saturated inbox can require manually redelivering a missed GitHub webhook. Do not reuse branches for unrelated work. This is a same-repo PR: existing CI can execute edited application code even when workflow files are unchanged. Require human review for merges; don't expose privileged tokens, reusable artifacts or secrets to checks running bot-branch code. Changes to protected CI/agent paths, credential-like files, symlinks, submodules and executable/mode changes are not published, but path filtering is not a sandbox.
-- One gateway, one LAN worker per instance ID and one dispatched turn at a time per instance; the queue can advance while an issue awaits an answer. Global caps: 50 queued/running/publishing tasks on current routes, 1,000 unprocessed webhooks (including paused routes), 50 repo mappings and 50 instances. Per-issue limits include 30 turns, 80 changed files, 256 KiB per changed file, 1 MiB changed contents, 4,000 tracked files, 32 MiB snapshot. Deduplication and routing/session bindings are retained; rotate backups and monitor disk. There is no UI for clearing stale mappings.
-
-## Verify
-
-```bash
+```sh
 npm ci
 npm run typecheck
 npm test
 npm run build
 npm run check:extension
-DEVBOT_DOMAIN=devbot.example.org docker compose -f deploy/compose.yaml config --quiet
+docker compose --env-file /dev/null -f deploy/compose.yaml config --quiet
 sh -n deploy/devbot-validate-node
 ```
 
-Tests use synthetic credentials, a fake GitHub and OpenChamber boundary, durable SQLite and a local Git worktree fixture; no GitHub writes, real OpenChamber session, deployment or real secrets are needed. `check:extension` rebuilds the actual manifest/service/panel, runs the released 2.8.1 SDK checker, and runs the bundled service and panel bridge through a loopback/TLS smoke test (requires `openssl`). See [test report](TESTING.md).
-
-**Before enabling a real repo:** on an expendable repo and the exact authenticated LAN instance, verify panel install/approval, masked save/rotation and persistence across pause/resume; App installation token minting and role reads; webhook receipt and duplicate redelivery; configured SSH/HTTPS fetch and project/worktree visibility; restricted agent, managed policy and provider on start **and send**; label → clarification → pause/resume → answer → validated PR/link/issue-close → PR revision on the same session; `staging` targeting; validator isolation and repository CI; rulesets and GitHub GraphQL commit compatibility; TLS issuance and service/SQLite restart. These live checks have not been performed here.
-
-Upstream contract references: [released service contract](https://github.com/openchamber/openchamber/blob/v2.8.1/packages/sdk/GUEST_SERVICES.md), [service API and events](https://github.com/openchamber/openchamber/blob/v2.8.1/packages/docs/content/docs/sdk/host.mdx), and [OpenCode V2 permissions](https://opencode.ai/docs/permissions). SDK `sessions.start` accepts a pre-existing directory; it does not provision worktrees or attach a native issue chip.
+These checks need no production credentials and don't deploy anything. See [TESTING.md](TESTING.md) for results and the remaining live checks, and the [OpenChamber 2.8.1 service contract](https://github.com/openchamber/openchamber/blob/v2.8.1/packages/sdk/GUEST_SERVICES.md) for extension details.

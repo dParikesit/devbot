@@ -14,6 +14,8 @@ services:
       DEVBOT_GATEWAY_CONFIG: /etc/devbot/gateway.toml
       DEVBOT_GITHUB_PRIVATE_KEY_FILE: /run/secrets/app_private_key
       DEVBOT_WEBHOOK_SECRET_FILE: /run/secrets/webhook_secret
+    ports:
+      - "127.0.0.1:8080:8080"
     volumes:
       - gateway-data:/state
       - ./gateway.toml:/etc/devbot/gateway.toml:ro
@@ -23,17 +25,6 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-  caddy:
-    image: caddy:2.11-alpine
-    restart: unless-stopped
-    environment:
-      DEVBOT_DOMAIN: ${DEVBOT_DOMAIN:?set a public DNS hostname in deploy/.env}
-    ports: ["80:80", "443:443"]
-    volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy-data:/data
-      - caddy-config:/config
-    depends_on: [gateway]
 secrets:
   app_private_key:
     file: ./secrets/app-private-key.pem
@@ -41,5 +32,3 @@ secrets:
     file: ./secrets/webhook-secret
 volumes:
   gateway-data:
-  caddy-data:
-  caddy-config:
