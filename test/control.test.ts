@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import type { Job, Report } from '../src/common.ts';
-import { digest, selectionOf } from '../src/control.ts';
+import { digest, selectionOf, workerSnapshot } from '../src/control.ts';
 import { parseGatewayToml } from '../src/gateway/config.ts';
 import { Engine } from '../src/gateway/engine.ts';
 import { gatewayServer } from '../src/gateway/http.ts';
@@ -52,19 +52,21 @@ test('TOML loads inline and file token, case-insensitive names, literal dotted r
   assert.equal(runtime.agent, undefined);
   assert.equal(runtime.repositories[0].local, '/lan/SecretMoon');
   assert.equal(runtime.repositories[0].worktreeRoot, 'default');
-  assert.equal(runtime.repositories[0].validator, 'node');
+  assert.equal(Object.hasOwn(runtime.repositories[0], 'validator'), false);
   const sample = readFileSync('deploy/gateway.example.toml', 'utf8').replace('REPLACE_WITH_A_GENERATED_32_BYTE_BASE64URL_TOKEN', workerSecret);
   assert.equal(parseGatewayToml(sample).repositories[0].name, 'dparikesit/devbot');
   const installed = parsed.instances.get('openchamber')!.snapshot;
   assert.deepEqual(selectionOf(installed), { model: 'test/model', agent: 'devbot-builder' });
-  // Byte-for-byte compatibility for an explicit devbot-builder installation.
-  const mapping = { local: '/lan/rocket', worktreeRoot: 'default', sshIdentity: 'none', validator: 'node' };
+  // Byte-for-byte route compatibility for an explicit devbot-builder installation.
+  const mapping = { local: '/lan/rocket', worktreeRoot: 'default', sshIdentity: 'none' };
   assert.equal(installed.repositories[0].route,
-    digest([1, 42, 'my-devbot[bot]', 'orion/rocket', 45, 123, 'openchamber', mapping, 'test/model', 'devbot-builder', 45]));
+    digest([1, 42, 'my-devbot[bot]', 'orion/rocket', 45, 123, 'openchamber', { ...mapping, validator: 'node' }, 'test/model', 'devbot-builder', 45]));
   assert.equal(installed.revision, digest({
-    version: 1, instance: 'openchamber', revision: '', model: 'test/model', agent: 'devbot-builder',
+    version: 2, instance: 'openchamber', revision: '', model: 'test/model', agent: 'devbot-builder',
     pollSeconds: 5, turnMinutes: 45, repositories: [{ ...mapping, name: 'orion/rocket', route: installed.repositories[0].route }],
   }));
+  assert.equal(workerSnapshot.safeParse({ ...installed, version: 1,
+    repositories: installed.repositories.map((r) => ({ ...r, validator: 'node' })) }).success, false);
 });
 
 test('runtime changes are deliberate; an omitted agent, another agent or another model changes the pinned route', () => {
@@ -96,6 +98,7 @@ test('TOML rejects weak/duplicate secrets, identity mismatch, unsafe mappings an
     `${configToml}\nworktreeRoot = "/tmp/elsewhere"`,
     `${configToml}\nsshIdentity = "/home/operator/.ssh/id_rsa"`,
     `${configToml}\nvalidator = ["/bin/sh", "-c", "some command"]`,
+    `${configToml}\nvalidator = "node"`,
     ...['/bin/sh', 'build --allow', '../build', 'x;echo', '', 'a'.repeat(129)].map((agent) =>
       configToml.replace('devbot-builder', agent)),
     ...['', 'openchamber/auto', 'missing-provider', 'provider//model', 'provider/a/../b', 'provider/name#variant'].map((model) =>
@@ -219,8 +222,21 @@ test('reassignment/removal pauses pinned running and queued intake; restoring ro
   assert.equal(engine.report('openchamber', { id: first.id, kind: 'dispatch' }), 'accepted');
   assert.equal(engine.report('openchamber', { id: first.id, kind: 'bound', session: 'ses_original', worktree: '/lan/original' }), 'accepted');
   take(engine, 8);
+  const oldRoute = digest([1, 42, 'my-devbot[bot]', 'orion/rocket', 45, 123, 'openchamber',
+    { local: '/lan/rocket', worktreeRoot: 'default', sshIdentity: 'none', validator: 'node' }, 'test/model', 'devbot-builder', 45]);
+  assert.equal(first.route, oldRoute);
+  const legacyLan = temp('legacy-binding', t);
+  const bindings = new SessionBindings(legacyLan, scope);
+  bindings.record({ ...first, route: oldRoute }, 'ses_original', '/lan/original');
+  // Recreate the pre-upgrade SQLite shape while keeping its task, inbox, outbox and delivery rows.
+  store.db.exec('DROP TABLE issue_status; DROP TABLE merge_checks; ALTER TABLE outbox DROP COLUMN target; PRAGMA user_version=1');
+  const history = ['tasks', 'inbox', 'outbox', 'deliveries'].map((table) =>
+    store.db.prepare(`SELECT ${table === 'outbox' ? 'id,task_key,content,created,due,attempts,done' : '*'} FROM ${table} ORDER BY rowid`).all());
   store.close();
   store = new Store(database);
+  assert.equal(store.db.prepare('PRAGMA user_version').get()?.user_version, 2);
+  assert.deepEqual(['tasks', 'inbox', 'outbox', 'deliveries'].map((table) =>
+    store.db.prepare(`SELECT ${table === 'outbox' ? 'id,task_key,content,created,due,attempts,done' : '*'} FROM ${table} ORDER BY rowid`).all()), history);
   for (const changedRuntime of [two.replace('agent = "devbot-builder"\n', ''), two.replace('test/model', 'test/replacement')]) {
     const changed = new Engine(store, parseGatewayToml(changedRuntime, () => secondToken), gh);
     assert.equal(changed.paused(), true);
@@ -255,6 +271,7 @@ test('reassignment/removal pauses pinned running and queued intake; restoring ro
   assert.equal(answer.session, 'ses_original');
   assert.equal(answer.base, 'main');
   assert.equal(answer.route, first.route);
+  assert.equal(new SessionBindings(legacyLan, scope).matches(answer, 'ses_original', '/lan/original'), true);
 });
 
 test('a removed runtime route cannot publish its pending result or block another instance from publishing', async (t) => {
@@ -317,7 +334,7 @@ test('LAN refresh fails closed on outage/stale snapshot; real scoped routes resu
         : `DEVBOT_OUTCOME {"turn":"${turn}","state":"question","question":"Which cabin should I use?"}` };
     },
   };
-  const work = { async prepare() { return worktree; }, async verifyAndValidate() { return initialChanges; } };
+  const work = { async prepare() { return worktree; }, async collectChanges() { return initialChanges; } };
   take(engine, 7);
   await engine.tick();
   const journal = new FileJournal(dir, bootstrap);

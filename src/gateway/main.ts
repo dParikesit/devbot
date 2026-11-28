@@ -32,7 +32,10 @@ try {
   const server = gatewayServer(engine, webhookSecret);
   server.listen(port, env.HOST ?? '127.0.0.1', () => console.info('gateway listening'));
   server.on('error', () => { console.error('gateway listener failed'); process.exitCode = 1; clearInterval(timer); });
-  const timer = setInterval(() => { void engine.tick().catch(() => console.error('gateway tick failed')); }, 1_000);
+  const timer = setInterval(() => {
+    void engine.tick().catch(() => console.error('gateway tick failed'));
+    void engine.tickIssueEffects().catch(() => console.error('issue status or merge processing failed'));
+  }, 1_000);
   const stop = () => {
     clearInterval(timer);
     server.close(() => { process.exit(0); });

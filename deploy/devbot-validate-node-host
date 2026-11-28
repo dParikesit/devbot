@@ -1,9 +1,0 @@
-#!/bin/sh
-# Host-native example for a trusted Node 24 repo with dependency-free acceptance
-# tests. Adapt the fixed test path in your installed copy for your repository.
-set -eu
-[ "$#" -eq 1 ]
-cd "$1"
-export CI=true
-# Name a test file explicitly so missing tests fail. No install or npm hooks.
-exec node --test --test-concurrency=2 ./test/acceptance.test.mjs

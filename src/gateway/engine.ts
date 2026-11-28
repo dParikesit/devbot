@@ -2,12 +2,28 @@ import { randomUUID } from 'node:crypto';
 import { blockedReasons, boundedText, branchFor, issueUrl, prUrl } from '../common.ts';
 import type { BlockReason, Job, Report } from '../common.ts';
 import type { GatewayConfig, Repository } from './config.ts';
+import { GitHubError, IssueStatusError } from './github.ts';
 import type { GitHub, Pull } from './github.ts';
 import type { Store, Task } from './store.ts';
 import type { Intake } from './webhook.ts';
 
 const maxAttempts = 8;
 const retryDelay = (attempts: number) => Math.min(300_000, 2_000 * (2 ** Math.min(8, attempts - 1)));
+const apiDelay = (error: unknown) => error instanceof GitHubError ? error.retryAfter : 0;
+const apiProblem = (error: unknown) => error instanceof GitHubError ? `GitHub HTTP ${error.status}`
+  : error instanceof IssueStatusError ? error.code : 'request-failed';
+const retryExplanation = (error: unknown) => {
+  if (error instanceof QueueFull) return 'The Devbot queue is full. Try again when more turns have finished.';
+  if (error instanceof GitHubError) {
+    if (error.retryAfter || error.status === 429) return 'GitHub rate-limited the request. Check gateway logs if it continues.';
+    if (error.status === 401 || error.status === 403) {
+      return 'GitHub denied the request. Check the App installation, repository permissions, and applicable branch rules.';
+    }
+    if (error.status === 404) return 'GitHub could not find or allow access to a required resource. Check the App installation and branch or PR.';
+    if (error.status === 409 || error.status === 422) return 'GitHub rejected the operation. Check the branch, PR state, and repository rules.';
+  }
+  return 'Devbot could not complete or verify the GitHub operation. Check GitHub access and the gateway logs.';
+};
 const marker = (id: string) => `<!-- devbot:${id} -->`;
 const prMarker = (task: Task) => marker(`issue:${task.repoId}:${task.issue}`);
 const keyFor = (repo: string, issue: number) => `${repo}:${issue}`;
@@ -15,9 +31,11 @@ const refreshInitialBase = (task: Task) => task.job.kind === 'start' && !task.di
   && !task.session && !task.worktree && !task.pull && !task.head;
 class StalePull extends Error {}
 class MissingBase extends Error {}
+class QueueFull extends Error {}
 
 export class Engine {
   private ticking = false;
+  private updatingIssue = false;
   private readonly offering = new Map<string, Promise<Job | null>>();
   private readonly routes: string;
   private readonly routesByInstance: ReadonlyMap<string, string>;
@@ -53,16 +71,26 @@ export class Engine {
     delete task.publication;
     this.save(task);
     const mention = this.config.botLogin.slice(0, -5);
-    const relabel = (reason === 'dispatch-unconfirmed' || reason === 'base-refresh-failed') && !task.session && !task.dispatchRecorded;
-    this.post(task, reason, `Devbot paused. ${blockedReasons[reason]}${reason === 'publish-failed'
-      ? ` Reply with \`@${mention} retry\` to retry publishing the same validated change.` : relabel
-        ? ' No session was dispatched for this issue. Reapply the trigger label to try again.' : ''}`);
+    const relabel = (reason === 'dispatch-unconfirmed' || reason === 'base-refresh-failed' || reason === 'worktree-unavailable')
+      && !task.session && !task.dispatchRecorded;
+    this.post(task, reason, `Devbot paused. ${blockedReasons[reason]}${relabel
+      ? ' No session was dispatched for this issue. Reapply the trigger label to try again.' : ''}`);
   }
-  private ownedPull(repo: Repository, task: Task, pull: Pull | null): pull is Pull {
-    return !!pull && pull.open && !pull.merged
+  private pullBinding(repo: Repository, task: Task, pull: Pull | null): pull is Pull {
+    return !!pull && (task.pull === null || task.pull === pull.number)
       && pull.headRepo === repo.name && pull.baseRepo === repo.name
+      && pull.headRepoId === repo.id && pull.baseRepoId === repo.id
       && pull.branch === task.job.branch && pull.base === task.job.base
       && pull.author === this.config.botLogin && pull.body.split(/\r?\n/).includes(prMarker(task));
+  }
+  private ownedPull(repo: Repository, task: Task, pull: Pull | null): pull is Pull {
+    return this.pullBinding(repo, task, pull) && pull.open && !pull.merged;
+  }
+  private mergedPull(repo: Repository, task: Task, pull: Pull | null): pull is Pull {
+    return this.pullBinding(repo, task, pull) && !pull.open && pull.merged;
+  }
+  private boundHead(task: Task, head: string) {
+    return task.head === head || task.publication?.commit === head;
   }
   private clearJobText(task: Task) { task.job.text = '(handled)'; }
 
@@ -80,31 +108,49 @@ export class Engine {
     const item = this.store.incoming(this.now(), this.routes);
     if (!item) return;
     const { event } = item;
+    let authorizedIssue: number | undefined;
     try {
-      const apply = await this.planIntake(event);
+      const apply = await this.planIntake(event, (issue) => { authorizedIssue = issue; });
       this.store.atomic(() => {
         apply?.();
         this.store.settleIncoming(event.key, item.attempts, this.now(), true);
       });
-    } catch {
+    } catch (error) {
       const attempts = item.attempts + 1;
-      if (attempts === maxAttempts) this.note('intake exhausted retries');
-      this.store.settleIncoming(event.key, attempts, this.now() + retryDelay(attempts), attempts >= maxAttempts);
+      const exhausted = attempts >= maxAttempts;
+      this.store.atomic(() => {
+        if (exhausted && authorizedIssue !== undefined) {
+          this.store.notifyIntake({ repo: event.repo, repoId: event.repoId, installation: event.installation,
+            issue: authorizedIssue, route: event.route }, `intake-failed:${event.key}`,
+          `Devbot stopped retrying this request. ${retryExplanation(error)} ${event.kind === 'start'
+            ? 'Reapply the trigger label after fixing the problem.' : 'Post the command again after fixing the problem.'}`, this.now());
+        }
+        this.store.settleIncoming(event.key, attempts, this.now() + Math.max(retryDelay(attempts), apiDelay(error)), exhausted);
+      });
+      if (exhausted) this.note(`intake exhausted retries: ${apiProblem(error)}`);
     }
   }
 
-  private async planIntake(event: Intake): Promise<(() => void) | undefined> {
+  private async planIntake(event: Intake, authorizeNotice: (issue: number) => void): Promise<(() => void) | undefined> {
     const repo = this.repoFor(event);
-    if (!repo || (repo.actors && !repo.actors.includes(event.actor))) return;
+    if (!repo) return;
+    if (event.kind === 'merge') {
+      const task = this.store.byPull(repo.name, event.number);
+      if (!task || this.repoFor(task) !== repo || task.job.branch !== event.branch || task.job.base !== event.base
+        || !this.boundHead(task, event.head)) return;
+      return () => this.store.wantMerge(task, event.head, this.now());
+    }
+    if (repo.actors && !repo.actors.includes(event.actor)) return;
     if (event.kind === 'start') {
       const key = keyFor(repo.name, event.number);
       const prior = this.store.get(key);
       if (prior && (!this.repoFor(prior) || prior.stage !== 'blocked' || prior.session || prior.dispatchRecorded
         || !['base-branch-missing', 'base-refresh-failed', 'worktree-unavailable', 'dispatch-unconfirmed'].includes(prior.reason ?? ''))) return;
       if (!(await this.gh.permission(repo, event.actor)).maintain) return;
+      authorizeNotice(event.number);
       const issue = await this.gh.issue(repo, event.number);
       if (!issue?.open || !issue.labels.includes(repo.label)) return;
-      if (this.store.pending(this.routes) >= 50) throw new Error('queue-full');
+      if (this.store.pending(this.routes) >= 50) throw new QueueFull();
       const base = repo.baseBranch ?? await this.gh.defaultBranch(repo);
       const rootSha = await this.gh.ref(repo, base);
       const text = boundedText(`Title: ${event.title}\n\n${event.text}`) || '(no issue text)';
@@ -124,11 +170,12 @@ export class Engine {
           task.stage = 'blocked';
           task.reason = 'base-branch-missing';
           this.save(task);
-          if (!prior) this.post(task, 'base-branch-missing',
-            `Devbot could not start: GitHub base branch \`${base}\` was not found. Fix the branch or Devbot configuration, then reapply the trigger label.`);
+          if (!prior || prior.reason !== 'base-branch-missing') this.post(task, 'base-branch-missing',
+            `Devbot could not start. ${blockedReasons['base-branch-missing']} Check the branch and TOML, then reapply the trigger label.`);
           return;
         }
         this.save(task);
+        this.store.wantStatus(task, 'todo', this.now());
         this.post(task, 'queued', 'Devbot queued this issue for OpenChamber. It will report here when the session starts.');
       };
     }
@@ -140,16 +187,24 @@ export class Engine {
       || !task.session || !task.worktree || task.turnCount >= 30)) return;
     if (event.mode === 'retry' && (task.stage !== 'blocked' || task.reason !== 'publish-failed' || !task.publication)) return;
     if (!(await this.gh.permission(repo, event.actor)).write) return;
+    authorizeNotice(task.issue);
     if (event.mode === 'retry') return () => {
       task.stage = 'publishing';
       task.publication!.attempts = 0;
       task.publication!.due = this.now();
       delete task.reason;
       this.save(task);
+      this.post(task, 'publication-retry-requested', 'Devbot is retrying publication of the same captured changes.');
     };
-    if (this.store.pending(this.routes) >= 50) throw new Error('queue-full');
+    if (this.store.pending(this.routes) >= 50) throw new QueueFull();
     if (task.pull) {
       const p = await this.gh.pull(repo, task.pull);
+      if (this.mergedPull(repo, task, p) && p.head === task.head) {
+        return () => {
+          this.store.wantMerge(task, p.head, this.now(), true);
+          this.block(task, 'stale-pull');
+        };
+      }
       if (!this.ownedPull(repo, task, p) || p.head !== task.head || await this.gh.ref(repo, task.job.branch) !== task.head) {
         return () => this.block(task, 'stale-pull');
       }
@@ -167,6 +222,7 @@ export class Engine {
       delete task.dispatchRecorded;
       delete task.reason;
       this.save(task);
+      this.store.wantStatus(task, 'todo', this.now());
     };
   }
 
@@ -228,7 +284,8 @@ export class Engine {
     if (!routes) return 'stale';
     return this.store.atomic(() => {
       const task = this.store.first('running', routes);
-      if (!task || task.job.id !== report.id || !this.repoFor(task)) return 'stale';
+      const repo = task && this.repoFor(task);
+      if (!task || task.job.id !== report.id || !repo) return 'stale';
       if (report.kind === 'dispatch') {
         // An acknowledged intent is single-use even if the local journal is lost or a second worker is started.
         if (task.dispatchRecorded) return 'stale';
@@ -242,6 +299,7 @@ export class Engine {
         task.session = report.session;
         task.worktree = report.worktree;
         this.save(task);
+        this.store.wantStatus(task, 'inProgress', this.now());
         this.post(task, 'started', task.job.kind === 'start'
           ? 'Devbot started a dedicated OpenChamber session and worktree.'
           : 'Devbot resumed the same OpenChamber session.');
@@ -262,7 +320,6 @@ export class Engine {
           expected: report.expected, changes: report.changes, created: this.now(), attempts: 0, due: this.now(),
         };
         this.save(task);
-        this.post(task, 'validated', 'Independent validation passed. Devbot is preparing the pull request.');
       }
       return 'accepted';
     });
@@ -281,11 +338,13 @@ export class Engine {
         if (error instanceof MissingBase) return this.block(task, 'base-branch-missing');
         const p = task.publication!;
         p.attempts++;
-        p.due = this.now() + retryDelay(p.attempts);
+        p.due = this.now() + Math.max(retryDelay(p.attempts), apiDelay(error));
         if (p.attempts >= maxAttempts) {
           task.stage = 'blocked';
           task.reason = 'publish-failed';
-          this.post(task, 'publish-failed', `Devbot paused. ${blockedReasons['publish-failed']} Reply with \`@${this.config.botLogin.slice(0, -5)} retry\`.`);
+          this.post(task, 'publish-failed', `Devbot stopped retrying. ${blockedReasons['publish-failed']} ${retryExplanation(error)} After fixing it, reply with \`@${this.config.botLogin.slice(0, -5)} retry\` to retry the same changes.`);
+        } else if (p.attempts === 3) {
+          this.post(task, 'publish-delay', `Devbot is still retrying publication. ${retryExplanation(error)}`);
         }
         this.save(task);
       });
@@ -296,12 +355,41 @@ export class Engine {
     const p = task.publication!;
     const { branch, base, id, pull: existing } = task.job;
     const message = `Devbot issue #${task.issue} (${id})`;
+    const awaitingCreate = !existing && p.pullAttemptAt !== undefined && this.now() - p.pullAttemptAt < 20_000;
+    const recoverMerge = async (pull: Pull | null) => {
+      if (!this.mergedPull(repo, task, pull)) return false;
+      if (pull.head === p.commit || (!p.commit && p.writeIntent && pull.head !== p.expected
+        && await this.gh.commitMatches(repo, pull.head, p.expected, message, p.changes))) {
+        p.commit = pull.head;
+        this.finishPublication(repo, task, pull, true);
+      } else if (pull.head === task.head) {
+        this.store.atomic(() => {
+          this.store.wantMerge(task, pull.head, this.now(), true);
+          this.block(task, 'stale-pull');
+        });
+      } else throw new StalePull();
+      return true;
+    };
+    const findPull = (candidates: Pull[]) => {
+      const candidate = candidates[0];
+      if (candidates.length !== 1 || !p.pullIntent || !this.pullBinding(repo, task, candidate)
+        || (!candidate.open && !candidate.merged) || candidate.head !== p.commit) throw new StalePull();
+      task.pull = candidate.number;
+      this.save(task);
+    };
+    // Recover a successful create whose response was lost, even if a reviewer merged immediately and GitHub deleted its branch.
+    if (!task.pull && p.pullIntent && p.commit) {
+      const candidates = await this.gh.pulls(repo, branch);
+      if (candidates.length) findPull(candidates);
+    }
+    const prior = task.pull ? await this.gh.pull(repo, task.pull) : null;
+    if (await recoverMerge(prior)) return;
+    if (task.pull && !prior && awaitingCreate) throw new Error('awaiting-pull-visibility');
     if (!await this.gh.ref(repo, base)) throw new MissingBase();
     let head = await this.gh.ref(repo, branch);
     if (existing) {
-      const pr = await this.gh.pull(repo, existing);
-      if (task.pull !== existing || !this.ownedPull(repo, task, pr) || !head
-        || (pr.head !== p.expected && pr.head !== head)) throw new StalePull();
+      if (task.pull !== existing || !this.ownedPull(repo, task, prior) || !head
+        || (prior.head !== p.expected && prior.head !== head)) throw new StalePull();
     } else if (!p.pullIntent) {
       // Do not adopt or overwrite an unrelated/closed PR, even one using this head name.
       if ((await this.gh.pulls(repo, branch)).length > 0) throw new StalePull();
@@ -317,6 +405,7 @@ export class Engine {
       }
     }
 
+    if (!head && awaitingCreate) throw new Error('awaiting-pull-visibility');
     if (!head) throw new StalePull();
     if (p.commit) {
       if (head !== p.commit) throw new StalePull();
@@ -340,17 +429,16 @@ export class Engine {
         p.pullIntent = true;
         p.pullAttemptAt = this.now();
         this.save(task);
-        await this.gh.createPull(repo, branch, base, `Devbot: ${task.title || `issue #${task.issue}`}`.replace(/[\r\n]/g, ' ').slice(0, 230),
-          `Devbot work for ${issueUrl(repo.name, task.issue)}.\n\nValidated by the configured LAN check. Review before merging.\n\n${prMarker(task)}`);
+        // Neither the issue's title/body nor model output may inject default-branch closing keywords into a generated PR.
+        await this.gh.createPull(repo, branch, base, `Devbot: work for issue #${task.issue}`,
+          `Devbot work for ${issueUrl(repo.name, task.issue)}.\n\nReview and test the changes before merging.\n\n${prMarker(task)}`);
         candidates = await this.gh.pulls(repo, branch);
         if (candidates.length === 0) throw new Error('pull-not-yet-visible');
       }
-      if (candidates.length !== 1 || !p.pullIntent || !this.ownedPull(repo, task, candidates[0])
-        || candidates[0].head !== p.commit) throw new StalePull();
-      task.pull = candidates[0].number;
-      this.save(task);
+      findPull(candidates);
     }
-    const confirmed = await this.gh.pull(repo, task.pull);
+    const confirmed = await this.gh.pull(repo, task.pull!);
+    if (await recoverMerge(confirmed)) return;
     if (!confirmed && !existing && !p.linked && p.pullAttemptAt !== undefined
       && this.now() - p.pullAttemptAt < 20_000) throw new Error('awaiting-pull-visibility');
     if (!this.ownedPull(repo, task, confirmed)) throw new StalePull();
@@ -358,42 +446,114 @@ export class Engine {
       if (existing && confirmed.head === p.expected) throw new Error('pull-head-not-yet-visible');
       throw new StalePull();
     }
-    if (!p.linked) {
-      await this.gh.comment(repo, task.issue, marker(`${id}:published`),
-        existing ? `Devbot updated the existing pull request: ${prUrl(repo.name, task.pull)}`
-          : `Devbot opened a pull request: ${prUrl(repo.name, task.pull)}`, p.created);
-      p.linked = true;
+    this.finishPublication(repo, task, confirmed, false);
+  }
+
+  private finishPublication(repo: Repository, task: Task, pull: Pull, merged: boolean) {
+    const p = task.publication!;
+    this.store.atomic(() => {
+      task.head = pull.head;
+      task.stage = 'published';
+      delete task.publication;
       this.save(task);
-    }
-    if (!existing) {
-      const issue = await this.gh.issue(repo, task.issue);
-      if (!issue) throw new Error('issue-unavailable');
-      if (issue.open) {
-        // Close only after a fresh lookup of that exact open PR and head, never on a create response alone.
-        const current = await this.gh.pull(repo, task.pull);
-        if (!this.ownedPull(repo, task, current) || current.head !== p.commit
-          || await this.gh.ref(repo, branch) !== p.commit) throw new StalePull();
-        await this.gh.closeIssue(repo, task.issue);
+      if (!p.linked) this.store.notify(task, `${task.job.id}:published`,
+        `${task.job.pull ? 'Devbot updated the existing pull request' : 'Devbot opened a pull request'}: ${prUrl(repo.name, pull.number)}`, p.created);
+      if (merged) this.store.wantMerge(task, pull.head, this.now(), true);
+      else this.store.wantStatus(task, 'inReview', this.now());
+    });
+  }
+
+  async tickIssueEffects(): Promise<void> {
+    // Status for an open issue can reopen it. Never overlap a status write with a Devbot close.
+    if (this.updatingIssue) return;
+    this.updatingIssue = true;
+    try {
+      const merge = this.store.mergeCheck(this.now(), this.routes);
+      if (merge) await this.tickMerge(merge);
+      else await this.tickStatus();
+    } finally { this.updatingIssue = false; }
+  }
+
+  private async tickStatus() {
+    const item = this.store.statusWrite(this.now(), this.routes);
+    if (!item) return;
+    const task = this.store.get(item.key);
+    const repo = task && this.repoFor(task);
+    if (!task || !repo) return;
+    const current = () => this.store.currentStatus(item);
+    try {
+      // One lane serializes mutations. The adapter checks current again just before sending a mutation.
+      const result = await this.gh.setIssueStatus(repo, task.issue, item.status, current);
+      if (current() && result !== 'superseded') {
+        if (result === 'preview-unavailable') this.note(`issue status ${task.key}: preview unavailable (not applied)`);
+        this.store.settleStatus(item, item.attempts, this.now(), true);
+      }
+    } catch (error) {
+      if (current()) {
+        const attempts = item.attempts + 1;
+        const exhausted = attempts >= maxAttempts;
+        this.note(`issue status ${task.key} ${item.status}: ${apiProblem(error)}${exhausted ? ' (retries exhausted)' : ''}`);
+        this.store.atomic(() => {
+          this.store.settleStatus(item, attempts, this.now() + Math.max(retryDelay(attempts), apiDelay(error)), exhausted);
+          if (exhausted) this.post(task, 'status-update-failed',
+            `Devbot could not update GitHub Issue Status. This does not stop publication. ${retryExplanation(error)}`);
+        });
       }
     }
-    task.head = p.commit;
-    task.stage = 'published';
-    delete task.publication;
-    this.save(task);
+  }
+
+  private async tickMerge(item: NonNullable<ReturnType<Store['mergeCheck']>>) {
+    const task = this.store.get(item.key);
+    const repo = task && this.repoFor(task);
+    try {
+      if (!task || !repo || !task.pull || !this.boundHead(task, item.head)) {
+        this.store.discardMerge(item);
+        if (item.verified) this.store.settleMerge(item, item.attempts, this.now(), true);
+        return;
+      }
+      const pull = await this.gh.pull(repo, task.pull);
+      if (!pull) throw new Error('pull-unavailable');
+      if (!this.pullBinding(repo, task, pull) || pull.head !== item.head || (!pull.open && !pull.merged)) {
+        this.store.discardMerge(item);
+        if (item.verified) {
+          this.note(`merge close ${item.key}: saved PR no longer matches verification`);
+          this.store.settleMerge(item, item.attempts, this.now(), true);
+        }
+        return;
+      }
+      if (!this.mergedPull(repo, task, pull)) throw new Error('merge-not-visible');
+      const live = this.store.get(task.key);
+      if (!live || live.pull !== task.pull || this.repoFor(live) !== repo || !this.boundHead(live, pull.head)
+        || !this.store.verifyMerge(item)) return;
+      const issue = await this.gh.issue(repo, live.issue);
+      if (!issue) throw new Error('issue-unavailable');
+      if (issue.open) await this.gh.closeIssue(repo, live.issue);
+      this.store.settleMerge(item, item.attempts, this.now(), true);
+    } catch (error) {
+      const attempts = Math.min(item.attempts + 1, maxAttempts);
+      const retry = attempts < maxAttempts ? retryDelay(attempts) : 3_600_000;
+      this.note(`merge close ${item.key}: ${apiProblem(error)} (will retry)`);
+      this.store.atomic(() => {
+        this.store.settleMerge(item, attempts, this.now() + Math.max(retry, apiDelay(error)), false);
+        if (attempts === 3 && task && this.store.mergeVerified(item)) this.store.notify(task, `merge:${task.repoId}:${task.pull}:${item.head}`,
+          `Devbot verified the PR merged but has not been able to close this issue. It will retry. ${retryExplanation(error)}`, this.now());
+      });
+    }
   }
 
   private async tickOutbox() {
     const post = this.store.outgoing(this.now(), this.routes);
     if (!post) return;
     const task = this.store.get(post.key);
-    const repo = task && this.repoFor(task);
+    const target = post.target ?? task;
+    const repo = target && this.repoFor(target);
     try {
-      if (repo) await this.gh.comment(repo, task.issue, marker(post.id), post.content, post.created);
+      if (repo && target) await this.gh.comment(repo, target.issue, marker(post.id), post.content, post.created);
       this.store.settleOutgoing(post.id, post.attempts, this.now(), true);
-    } catch {
+    } catch (error) {
       const attempts = post.attempts + 1;
-      if (attempts === maxAttempts) this.note('issue notification exhausted retries');
-      this.store.settleOutgoing(post.id, attempts, this.now() + retryDelay(attempts), attempts >= maxAttempts);
+      if (attempts === maxAttempts) this.note(`issue notification ${post.key} exhausted retries: ${apiProblem(error)}`);
+      this.store.settleOutgoing(post.id, attempts, this.now() + Math.max(retryDelay(attempts), apiDelay(error)), attempts >= maxAttempts);
     }
   }
 }

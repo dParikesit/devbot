@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import type { Change } from '../src/common.ts';
 import { parseGatewayToml } from '../src/gateway/config.ts';
-import type { GitHub, Pull } from '../src/gateway/github.ts';
+import type { GitHub, IssueStatus, IssueStatusResult, Pull } from '../src/gateway/github.ts';
 import type { Repository } from '../src/gateway/config.ts';
 
 export const rootSha = 'a'.repeat(40);
@@ -49,6 +49,9 @@ export class FakeGitHub implements GitHub {
   ambiguousCommit = false;
   ambiguousPull = false;
   closeError = false;
+  commentError = false;
+  pullTitles = new Map<number, string>();
+  statuses: [string, number, IssueStatus][] = [];
   async permission(_repo: Repository, actor: string) {
     return { write: actor === 'maintainer' || actor === 'writer', maintain: actor === 'maintainer' };
   }
@@ -81,14 +84,17 @@ export class FakeGitHub implements GitHub {
     const p = this.pullMap.get(number);
     return p ? { ...p } : null;
   }
-  async createPull(r: Repository, branch: string, base: string, _title: string, body: string) {
+  async createPull(r: Repository, branch: string, base: string, title: string, body: string) {
     const number = 100 + this.pullMap.size;
+    this.pullTitles.set(number, title);
     this.pullMap.set(number, { number, open: true, merged: false, branch, base,
-      headRepo: r.name, baseRepo: r.name, head: this.refs.get(branch)!, body, author: config.botLogin });
+      headRepo: r.name, baseRepo: r.name, headRepoId: r.id, baseRepoId: r.id,
+      head: this.refs.get(branch)!, body, author: config.botLogin });
     this.writes.push('create-pull');
     if (this.ambiguousPull) { this.ambiguousPull = false; throw Error('connection lost after PR create'); }
   }
   async comment(_repo: Repository, issue: number, marker: string, body: string) {
+    if (this.commentError) throw Error('GitHub comment unavailable');
     if (this.comments.has(marker)) return;
     this.comments.set(marker, body);
     this.writes.push(body.includes('https://github.com/') ? `link-${issue}` : `notice-${issue}`);
@@ -97,5 +103,11 @@ export class FakeGitHub implements GitHub {
     if (this.closeError) throw Error('GitHub close unavailable');
     this.issues.set(issue, false);
     this.writes.push(`close-${issue}`);
+  }
+  async setIssueStatus(repo: Repository, issue: number, status: IssueStatus, current: () => boolean): Promise<IssueStatusResult> {
+    if (!current()) return 'superseded';
+    if (this.issues.get(issue) !== true) return 'closed';
+    this.statuses.push([repo.name, issue, status]);
+    return 'applied';
   }
 }

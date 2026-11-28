@@ -23,4 +23,3 @@ actors = ["maintainer-example"]
 # baseBranch = "staging" # Default: select GitHub's default branch at intake; verify its tip again before first offer.
 worktreeRoot = "default"
 sshIdentity = "deploy-key" # For a private SSH origin; use "none" for public HTTPS.
-validator = "node"

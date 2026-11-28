@@ -121,21 +121,32 @@ export const questionText = z.string().trim().min(8).max(500).refine((s) =>
   s.endsWith('?') && /^[\p{L}\p{M}\p{N} .,?!();'’–-]+$/u.test(s)
   && !/\b(?:https?|www|ghp_|github_pat|sk-|password|api key|bearer|secret)\b/i.test(s));
 
+export const agentBlockCauses = [
+  'tests-failed', 'lint-failed', 'typecheck-failed', 'build-failed', 'checks-failed', 'checks-unavailable', 'tool-permission',
+] as const;
 export const blockedReasons = {
   'base-branch-missing': 'The configured GitHub base branch was not found. Devbot will not fall back to another branch.',
   'base-refresh-failed': 'Devbot could not verify the latest GitHub base as a fast-forward from intake. It did not use a stale or rewritten base. Check the branch and GitHub access before trying again.',
-  'worktree-unavailable': 'The configured checkout, branch, or worktree could not be verified. Check the LAN worker.',
+  'worktree-unavailable': 'Devbot could not verify the checkout, remote branch, or worktree. Check the LAN repo mapping, Git access, and worktree ownership.',
   'dispatch-unconfirmed': 'The pending turn could not be safely dispatched. Devbot will not replay it. Inspect OpenChamber before requesting a revision.',
   'host-start-uncertain': 'OpenChamber session creation could not be confirmed. Check that the selected model and primary agent are available in the worktree. Devbot will not substitute a selection or start a duplicate.',
   'needs-local-input': 'OpenChamber is waiting for local input or permission. Review the session in OpenChamber; Devbot will not grant permissions.',
-  'session-unavailable': 'The saved OpenChamber session is unavailable. Devbot will not replace it.',
-  'turn-uncertain': 'The turn did not return a current, recognized outcome. Review the session before requesting another revision.',
-  'agent-blocked': 'The session reported that it could not complete the work. Review the session and request a revision when ready.',
+  'session-unavailable': 'The saved OpenChamber session is unavailable. Check it in OpenChamber; Devbot will not replace it.',
+  'turn-uncertain': 'The turn timed out or did not return a current, recognized outcome. Review the session in OpenChamber.',
+  'host-turn-failed': 'OpenChamber reported that the turn failed. Inspect the session in OpenChamber before trying again.',
+  'agent-blocked': 'The coding agent reported a blocker without a recognized cause. Review the session in OpenChamber.',
+  'tests-failed': 'Tests failed. Review the reported failures in OpenChamber before requesting a revision.',
+  'lint-failed': 'Lint checks failed. Review the findings in OpenChamber before requesting a revision.',
+  'typecheck-failed': 'Type checks failed. Review the findings in OpenChamber before requesting a revision.',
+  'build-failed': 'The build failed. Review the failure in OpenChamber before requesting a revision.',
+  'checks-failed': 'A required repository check failed. Inspect the session in OpenChamber before requesting a revision.',
+  'checks-unavailable': 'A required repository check could not run. Check the dependencies and local environment in OpenChamber.',
+  'tool-permission': 'The coding agent was blocked by a tool permission. Review it in OpenChamber; Devbot cannot approve it from GitHub.',
   'no-changes': 'No new file changes were found. Nothing was published.',
-  'unsafe-changes': 'The changes include unsupported paths, file modes, or sizes. Nothing was published.',
-  'validation-failed': 'The configured independent validation did not pass. Nothing was published.',
+  'unsafe-changes': 'The changes could not be safely captured. Check for unsupported file paths, modes or sizes, or changes made during capture. Nothing was published.',
+  'validation-failed': 'The previous worker’s external validation did not pass. Nothing was published.',
   'stale-pull': 'The saved pull request or branch is missing, closed, or has moved unexpectedly. Devbot will not replace it or close the issue.',
-  'publish-failed': 'GitHub publication did not finish. After checking the App and branch, use the retry command.',
+  'publish-failed': 'GitHub publication did not finish.',
 } as const;
 export type BlockReason = keyof typeof blockedReasons;
 export const reportSchema = z.discriminatedUnion('kind', [

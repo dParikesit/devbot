@@ -43,7 +43,7 @@ export function parseGatewayToml(raw: string, readToken = (file: string) => read
       const secret = token ?? instanceToken.parse(readToken(tokenFile!).trim());
       if (tokens.has(secret)) throw new Error();
       tokens.add(secret);
-      instances.set(name, { token: secret, snapshot: { version: 1, instance: name, revision: '', ...runtime, repositories: [] } });
+      instances.set(name, { token: secret, snapshot: { version: 2, instance: name, revision: '', ...runtime, repositories: [] } });
     }
     const repositories: Repository[] = [];
     const names = new Set<string>();
@@ -57,7 +57,9 @@ export function parseGatewayToml(raw: string, readToken = (file: string) => read
         names.add(name);
         ids.add(id);
         const { model, agent, turnMinutes } = target.snapshot;
-        const route = digest([1, config.appId, config.botLogin, name, id, installation, instance, mapping, model, agent, turnMinutes]);
+        // The retired setting was always this constant. Keep it solely in the v1 route hash to preserve persisted bindings.
+        const route = digest([1, config.appId, config.botLogin, name, id, installation, instance,
+          { ...mapping, validator: 'node' }, model, agent, turnMinutes]);
         target.snapshot.repositories.push({ name, route, ...mapping });
         repositories.push({ name, id, installation, label, baseBranch, actors, instance, route });
       }

@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { BlockReason, Change, Job } from '../common.ts';
+import type { IssueStatus } from './github.ts';
 import type { Intake } from './webhook.ts';
 
 export type Publication = {
@@ -12,7 +13,10 @@ export type Task = {
   job: Job; reason?: BlockReason; pull: number | null; head: string | null; session: string | null; worktree: string | null;
   turnCount: number; created: number; updated: number; dispatchRecorded?: true; publication?: Publication;
 };
-export type Outbox = { id: string; key: string; content: string; created: number; attempts: number };
+type NoticeTarget = { repo: string; repoId: number; installation: number; issue: number; route: string };
+export type Outbox = { id: string; key: string; target?: NoticeTarget; content: string; created: number; attempts: number };
+type StatusWrite = { key: string; generation: string; status: IssueStatus; attempts: number };
+type MergeCheck = { key: string; head: string; attempts: number; verified: boolean };
 export class StoreVersionError extends Error {}
 
 export class Store {
@@ -35,13 +39,22 @@ export class Store {
     try {
       this.atomic(() => {
         const version = this.db.prepare('PRAGMA user_version').get()?.user_version;
-        if (version === 1) return;
-        if (version !== 0 || this.db.prepare('SELECT 1 FROM tasks LIMIT 1').get()
+        if (version === 2) return;
+        if (version !== 1 && (version !== 0 || this.db.prepare('SELECT 1 FROM tasks LIMIT 1').get()
           || this.db.prepare('SELECT 1 FROM inbox WHERE done=0 LIMIT 1').get()
-          || this.db.prepare('SELECT 1 FROM outbox WHERE done=0 LIMIT 1').get()) {
+          || this.db.prepare('SELECT 1 FROM outbox WHERE done=0 LIMIT 1').get())) {
           throw new StoreVersionError('gateway database version has unowned or unsupported state');
         }
-        this.db.exec('PRAGMA user_version = 1');
+        this.db.exec(`
+          ALTER TABLE outbox ADD COLUMN target TEXT;
+          CREATE TABLE issue_status (task_key TEXT PRIMARY KEY, generation TEXT NOT NULL,
+            status TEXT NOT NULL, due INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0);
+          CREATE INDEX issue_status_due ON issue_status(done,due);
+          CREATE TABLE merge_checks (task_key TEXT PRIMARY KEY, head TEXT NOT NULL, due INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0, verified INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0);
+          CREATE INDEX merge_checks_due ON merge_checks(done,due);
+          PRAGMA user_version = 2;
+        `);
       });
     } catch (error) {
       this.db.close();
@@ -116,15 +129,72 @@ export class Store {
     this.db.prepare('INSERT OR IGNORE INTO outbox(id,task_key,content,created,due) VALUES (?,?,?,?,?)')
       .run(id, task.key, content, now, now);
   }
+  notifyIntake(target: NoticeTarget, id: string, content: string, now: number) {
+    this.db.prepare('INSERT OR IGNORE INTO outbox(id,task_key,target,content,created,due) VALUES (?,?,?,?,?,?)')
+      .run(id, `${target.repo}:${target.issue}`, JSON.stringify(target), content, now, now);
+  }
   outgoing(now: number, routes: string): Outbox | undefined {
-    const r = this.db.prepare(`SELECT outbox.id,task_key,content,created,attempts FROM outbox
-      JOIN tasks ON tasks.key=outbox.task_key WHERE done=0 AND outbox.due<=?
-      AND json_extract(tasks.data,'$.job.route') IN (SELECT value FROM json_each(?))
+    const r = this.db.prepare(`SELECT outbox.id,task_key,target,content,created,attempts FROM outbox
+      LEFT JOIN tasks ON tasks.key=outbox.task_key WHERE done=0 AND outbox.due<=?
+      AND COALESCE(json_extract(outbox.target,'$.route'),json_extract(tasks.data,'$.job.route')) IN (SELECT value FROM json_each(?))
       ORDER BY outbox.due,outbox.rowid LIMIT 1`).get(now, routes);
-    return r && { id: String(r.id), key: String(r.task_key), content: String(r.content), created: Number(r.created), attempts: Number(r.attempts) };
+    return r && { id: String(r.id), key: String(r.task_key), target: typeof r.target === 'string' ? JSON.parse(r.target) as NoticeTarget : undefined,
+      content: String(r.content), created: Number(r.created), attempts: Number(r.attempts) };
   }
   settleOutgoing(id: string, attempts: number, due: number, done: boolean) {
-    this.db.prepare("UPDATE outbox SET attempts=?,due=?,done=?,content=CASE WHEN ? THEN '' ELSE content END WHERE id=?")
-      .run(attempts, due, Number(done), Number(done), id);
+    this.db.prepare(`UPDATE outbox SET attempts=?,due=?,done=?,content=CASE WHEN ? THEN '' ELSE content END,
+      target=CASE WHEN ? THEN NULL ELSE target END WHERE id=?`).run(attempts, due, Number(done), Number(done), Number(done), id);
+  }
+
+  wantStatus(task: Task, status: IssueStatus, now: number) {
+    this.db.prepare(`INSERT INTO issue_status(task_key,generation,status,due) VALUES (?,?,?,?)
+      ON CONFLICT(task_key) DO UPDATE SET generation=excluded.generation,
+      status=excluded.status,due=excluded.due,attempts=0,done=0
+      WHERE issue_status.generation<>excluded.generation`).run(task.key, `${task.job.id}:${status}`, status, now);
+  }
+  statusWrite(now: number, routes: string): StatusWrite | undefined {
+    const r = this.db.prepare(`SELECT issue_status.* FROM issue_status JOIN tasks ON tasks.key=issue_status.task_key
+      WHERE issue_status.done=0 AND issue_status.due<=?
+      AND json_extract(tasks.data,'$.job.route') IN (SELECT value FROM json_each(?))
+      AND NOT EXISTS (SELECT 1 FROM merge_checks WHERE merge_checks.task_key=issue_status.task_key)
+      ORDER BY issue_status.due,issue_status.rowid LIMIT 1`).get(now, routes);
+    return r && { key: String(r.task_key), generation: String(r.generation),
+      status: r.status as IssueStatus, attempts: Number(r.attempts) };
+  }
+  currentStatus(item: StatusWrite): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM issue_status WHERE task_key=? AND generation=? AND done=0
+      AND NOT EXISTS (SELECT 1 FROM merge_checks WHERE merge_checks.task_key=issue_status.task_key)`).get(item.key, item.generation);
+  }
+  settleStatus(item: StatusWrite, attempts: number, due: number, done: boolean) {
+    this.db.prepare('UPDATE issue_status SET attempts=?,due=?,done=? WHERE task_key=? AND generation=?')
+      .run(attempts, due, Number(done), item.key, item.generation);
+  }
+
+  wantMerge(task: Task, head: string, now: number, verified = false) {
+    this.db.prepare(`INSERT INTO merge_checks(task_key,head,due,verified) VALUES (?,?,?,?)
+      ON CONFLICT(task_key) DO UPDATE SET head=excluded.head,due=excluded.due,attempts=0,verified=excluded.verified
+      WHERE merge_checks.done=0 AND merge_checks.verified=0 AND (merge_checks.head<>excluded.head OR excluded.verified=1)`)
+      .run(task.key, head, now, Number(verified));
+  }
+  mergeCheck(now: number, routes: string): MergeCheck | undefined {
+    const r = this.db.prepare(`SELECT merge_checks.* FROM merge_checks JOIN tasks ON tasks.key=merge_checks.task_key
+      WHERE merge_checks.done=0 AND merge_checks.due<=?
+      AND json_extract(tasks.data,'$.job.route') IN (SELECT value FROM json_each(?))
+      ORDER BY merge_checks.due,merge_checks.rowid LIMIT 1`).get(now, routes);
+    return r && { key: String(r.task_key), head: String(r.head), attempts: Number(r.attempts), verified: r.verified === 1 };
+  }
+  verifyMerge(item: MergeCheck): boolean {
+    return this.db.prepare('UPDATE merge_checks SET verified=1 WHERE task_key=? AND head=? AND done=0')
+      .run(item.key, item.head).changes === 1;
+  }
+  mergeVerified(item: MergeCheck): boolean {
+    return !!this.db.prepare('SELECT 1 FROM merge_checks WHERE task_key=? AND head=? AND verified=1 AND done=0').get(item.key, item.head);
+  }
+  discardMerge(item: MergeCheck) {
+    this.db.prepare('DELETE FROM merge_checks WHERE task_key=? AND head=? AND verified=0 AND done=0').run(item.key, item.head);
+  }
+  settleMerge(item: MergeCheck, attempts: number, due: number, done: boolean) {
+    this.db.prepare('UPDATE merge_checks SET attempts=?,due=?,done=? WHERE task_key=? AND head=? AND done=0')
+      .run(attempts, due, Number(done), item.key, item.head);
   }
 }

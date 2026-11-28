@@ -7,7 +7,8 @@ import type { TestContext } from 'node:test';
 import type { AddressInfo } from 'node:net';
 import type { Job, Report } from '../src/common.ts';
 import { Engine as ScopedEngine } from '../src/gateway/engine.ts';
-import { GitHubApp } from '../src/gateway/github.ts';
+import { GitHubApp, GitHubError, IssueStatusError } from '../src/gateway/github.ts';
+import type { Pull } from '../src/gateway/github.ts';
 import { Store } from '../src/gateway/store.ts';
 import { gatewayServer } from '../src/gateway/http.ts';
 import { takeEvent } from '../src/gateway/webhook.ts';
@@ -39,6 +40,12 @@ const comment = (id: number, text: string, target: number, pull = false, actor =
   comment: { id, body: text, user: actor },
 });
 const key = 'orion/rocket:7';
+const mergedHook = (p: Pull) => ({
+  ...origin, action: 'closed', number: p.number, sender: { login: 'automation[bot]', type: 'Bot' },
+  pull_request: { number: p.number, state: 'closed', merged: p.merged,
+    head: { ref: p.branch, sha: p.head, repo: { id: p.headRepoId, full_name: p.headRepo } },
+    base: { ref: p.base, repo: { id: p.baseRepoId, full_name: p.baseRepo } } },
+});
 
 function clock() {
   let time = Date.now() + 10_000;
@@ -128,7 +135,7 @@ test('one SQLite-backed session survives a clarification restart, reconciles amb
   };
   const work = {
     async prepare(j: Job) { assert.equal(j.repo, 'orion/rocket'); return '/local/owned-worktrees/issue-7'; },
-    async verifyAndValidate(j: Job) {
+    async collectChanges(j: Job) {
       return j.kind === 'revise' ? revisionChanges : initialChanges;
     },
   };
@@ -190,9 +197,9 @@ test('one SQLite-backed session survives a clarification restart, reconciles amb
   time.progress();
   await engine.tick();
   assert.equal(store.get(key)?.stage, 'published');
-  assert.equal(gh.issues.get(7), false);
+  assert.equal(gh.issues.get(7), true);
   assert.ok(gh.writes.indexOf('create-pull') < gh.writes.indexOf('link-7'));
-  assert.ok(gh.writes.indexOf('link-7') < gh.writes.indexOf('close-7'));
+  assert.ok(!gh.writes.includes('close-7'));
   intake(engine, 'issue_comment', comment(12, '@my-devbot[bot] revise Add a second seat.', 100, true, human('writer')), 'revision');
   await engine.tick();
   await runner.tick();
@@ -208,9 +215,19 @@ test('one SQLite-backed session survives a clarification restart, reconciles amb
   assert.equal(store.get(key)?.stage, 'published');
   assert.equal(gh.pullMap.size, 1);
   assert.equal(gh.commits.size, 2);
-  assert.equal(gh.writes.filter((s) => s === 'close-7').length, 1);
+  assert.equal(gh.writes.filter((s) => s === 'close-7').length, 0);
   assert.equal(starts, 1);
-  // The same issue accepts revisions even after being closed.
+  for (const [prompt, turn] of [[prompts[0], first], [prompts[1], second], [prompts[2], third]] as const) {
+    assert.ok(prompt.includes('The automation runs its own publishing.'));
+    assert.ok(prompt.includes('Before replying with ready, run the relevant repository checks (tests, lint, type checks, and build as applicable) and make sure they pass. If a required check fails or cannot be run, use blocked.'));
+    assert.ok(prompt.includes('Do not request tool permission remotely; only the OpenChamber operator can grant it.'));
+    assert.ok(prompt.includes(`DEVBOT_OUTCOME {"turn":"${turn.id}","state":"ready"}`));
+    assert.ok(prompt.includes(`DEVBOT_OUTCOME {"turn":"${turn.id}","state":"blocked"}`));
+    assert.ok(prompt.includes(`DEVBOT_OUTCOME {"turn":"${turn.id}","state":"question","question":"One short question here?"}`));
+    assert.ok(!prompt.includes('its own validation'));
+  }
+  // The same issue accepts revisions after being manually closed and does not reopen.
+  gh.issues.set(7, false);
   intake(engine, 'issue_comment', comment(13, '@my-devbot revise Make it blue.', 7), 'closed-issue-command');
   await engine.tick();
   assert.equal(store.get(key)?.stage, 'queued');
@@ -286,7 +303,7 @@ async function interruptedTurn(t: TestContext, kind: 'answer' | 'revise') {
   };
   const work = {
     async prepare(value: Job) { return value.issue === 7 ? '/local/worktree' : '/local/worktree-8'; },
-    async verifyAndValidate() { observed.validations++; return revisionChanges; },
+    async collectChanges() { observed.validations++; return revisionChanges; },
   };
   const settings = { agent: 'devbot-builder', model: 'test/model', turnMinutes: 45 } as const;
   const worker = (client: Gateway = gateway, local: Journal = journal) =>
@@ -455,7 +472,7 @@ test('first offer pins a staging fast-forward across concurrent polls and restar
   await engine.tick();
   assert.equal(await engine.next(), null);
   assert.equal(store.get(key)?.reason, 'base-branch-missing');
-  assert.ok([...gh.comments.values()].some((s) => s.includes('base branch `staging`')));
+  assert.ok([...gh.comments.values()].some((s) => s.includes('configured GitHub base branch was not found')));
   assert.deepEqual([...gh.refs.keys()], ['main']);
   gh.refs.set('staging', rootSha);
   intake(engine, 'issues', tag(), 'new-staging-label');
@@ -498,7 +515,7 @@ test('first offer pins a staging fast-forward across concurrent polls and restar
   assert.deepEqual([...gh.commits.values()].map((commit) => commit.expected), [stageSha]);
   assert.equal(gh.pullMap.get(100)?.base, 'staging');
   assert.match(gh.pullMap.get(100)!.body, /https:\/\/github\.com\/orion\/rocket\/issues\/7/);
-  assert.equal(gh.issues.get(7), false);
+  assert.equal(gh.issues.get(7), true);
   const beforeRevision = gh.ref.bind(gh);
   gh.ref = async (repo, branch) => {
     assert.notEqual(branch, 'staging', 'a revision must not refresh the selected GitHub base');
@@ -573,7 +590,7 @@ test('a closed, missing, moved, or pre-existing foreign PR is never replaced or 
   const job = (await engine.next())!;
   quickReady(engine, job);
   gh.pullMap.set(200, { number: 200, open: false, merged: false, branch: job.branch, base: job.base, headRepo: repo.name,
-    baseRepo: repo.name, head: rootSha, author: 'human', body: '' });
+    baseRepo: repo.name, headRepoId: repo.id, baseRepoId: repo.id, head: rootSha, author: 'human', body: '' });
   await engine.tick();
   assert.equal(store.get(key)?.reason, 'stale-pull');
   assert.equal(gh.issues.get(7), true);
@@ -602,9 +619,9 @@ test('a closed, missing, moved, or pre-existing foreign PR is never replaced or 
   assert.equal(gh.writes.filter((item) => item === 'create-pull').length, 1);
 });
 
-test('a validation failure and no changes cannot publish or close', async (t) => {
-  const dir = temp('failed-validation', t);
-  for (const reason of ['validation-failed', 'no-changes'] as const) {
+test('unsafe changes and no changes cannot publish, reach review, or close', async (t) => {
+  const dir = temp('change-checks', t);
+  for (const reason of ['unsafe-changes', 'no-changes'] as const) {
     const store = new Store(':memory:');
     const gh = new FakeGitHub();
     const time = clock();
@@ -622,7 +639,7 @@ test('a validation failure and no changes cannot publish or close', async (t) =>
       async lastReply() { return { reply: `DEVBOT_OUTCOME {"turn":"${id}","state":"ready"}` }; },
     }, {
       async prepare() { return '/tree'; },
-      async verifyAndValidate() { throw new WorkError(reason); },
+      async collectChanges() { throw new WorkError(reason); },
     }, { agent: 'devbot-builder', model: 'test/model', turnMinutes: 45 }, time.now);
     await runner.tick();
     await engine.tick();
@@ -630,6 +647,8 @@ test('a validation failure and no changes cannot publish or close', async (t) =>
     assert.equal(gh.refs.size, 1);
     assert.equal(gh.pullMap.size, 0);
     assert.equal(gh.issues.get(7), true);
+    await engine.tickIssueEffects();
+    assert.deepEqual(gh.statuses, [[repo.name, 7, 'inProgress']]);
     store.close();
   }
 });
@@ -656,7 +675,7 @@ test('the VPS dispatch marker survives loss of the LAN journal and prevents a se
     async lastReply(): Promise<never> { assert.fail('must not inspect an unknown session'); },
   }, {
     async prepare(): Promise<never> { assert.fail('must not prepare a second worktree'); },
-    async verifyAndValidate(): Promise<never> { assert.fail('must not validate'); },
+    async collectChanges(): Promise<never> { assert.fail('must not collect changes'); },
   }, { agent: 'devbot-builder', model: 'test/model', turnMinutes: 45 }, time.now);
   await runner.tick();
   time.progress();
@@ -675,16 +694,20 @@ test('exhausted publication can be retried by a writer without recutting a branc
   intake(engine, 'issues', tag(), 'close-retry');
   await engine.tick();
   const job = (await engine.next())!;
-  gh.closeError = true;
+  const readPull = gh.pull.bind(gh);
+  gh.pull = async () => { throw new GitHubError(403); };
   quickReady(engine, job);
   for (let i = 0; i < 8; i++) { await engine.tick(); time.progress(); }
   assert.equal(store.get(key)?.reason, 'publish-failed');
   assert.equal(gh.issues.get(7), true);
-  gh.closeError = false;
+  assert.equal([...gh.comments.values()].filter((s) => s.includes('still retrying publication')).length, 1);
+  assert.equal([...gh.comments.values()].filter((s) => s.includes('stopped retrying') && s.includes('GitHub denied the request')).length, 1);
+  assert.ok(![...gh.comments.values()].some((s) => /\bpassed\b/i.test(s)));
+  gh.pull = readPull;
   intake(engine, 'issue_comment', comment(61, '@my-devbot retry', 100, true, human('writer')), 'retry');
   await engine.tick();
   assert.equal(store.get(key)?.stage, 'published');
-  assert.equal(gh.issues.get(7), false);
+  assert.equal(gh.issues.get(7), true);
   assert.deepEqual(gh.writes.filter((w) => ['create-ref', 'commit', 'create-pull', 'link-7'].includes(w)),
     ['create-ref', 'commit', 'create-pull', 'link-7']);
 });
@@ -728,4 +751,382 @@ test('App uses signed JWT and a per-repository installation token with explicitl
     assert.equal(await app.isAncestor(repo, rootSha, stageSha), false);
   }
   assert.equal(tokenCalls, 1);
+});
+
+test('native status follows queue, binding and verified PR across clarification and revision', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gh = new FakeGitHub();
+  const engine = new Engine(store, config, gh, clock().now);
+  const observed = () => gh.statuses.map(([, , stage]) => stage);
+  gh.commentError = true;
+  intake(engine, 'issues', { ...tag(), issue: { ...tag().issue, title: 'Fixes #8', body: 'Closes #9' } }, 'status-start');
+  await engine.tick();
+  await engine.tickIssueEffects();
+  assert.deepEqual(observed(), ['todo']);
+  const job = (await engine.next())!;
+  assert.equal(engine.report({ id: job.id, kind: 'dispatch' }), 'accepted');
+  await engine.tickIssueEffects();
+  assert.deepEqual(observed(), ['todo'], 'neither offering nor claiming proves a session started');
+  const binding = { worktree: '/local/worktree', session: 'ses_owned' };
+  engine.report({ id: job.id, kind: 'bound', ...binding });
+  await engine.tickIssueEffects();
+  engine.report({ id: job.id, kind: 'question', question: 'What color?' });
+  intake(engine, 'issue_comment', comment(100, `@my-devbot answer ${job.id} Blue.`, 7), 'status-answer');
+  await engine.tick();
+  await engine.tickIssueEffects();
+  const answer = (await engine.next())!;
+  engine.report({ id: answer.id, kind: 'dispatch' });
+  engine.report({ id: answer.id, kind: 'bound', ...binding });
+  await engine.tickIssueEffects();
+  engine.report({ id: answer.id, kind: 'ready', expected: answer.expected, changes: initialChanges });
+  await engine.tickIssueEffects();
+  assert.deepEqual(observed(), ['todo', 'inProgress', 'todo', 'inProgress']);
+  await engine.tick();
+  assert.equal(gh.issues.get(7), true);
+  assert.equal(store.get(key)?.stage, 'published', 'issue notifications do not gate publication');
+  assert.equal(gh.pullTitles.get(100), 'Devbot: work for issue #7');
+  assert.match(gh.pullMap.get(100)!.body, /https:\/\/github\.com\/orion\/rocket\/issues\/7/);
+  assert.doesNotMatch(gh.pullMap.get(100)!.body, /(?:fixes|closes)/i);
+  await engine.tickIssueEffects();
+  assert.deepEqual(observed(), ['todo', 'inProgress', 'todo', 'inProgress', 'inReview']);
+  intake(engine, 'issue_comment', comment(101, '@my-devbot revise Change it.', 100, true), 'status-revision');
+  await engine.tick();
+  await engine.tickIssueEffects();
+  const revision = (await engine.next())!;
+  engine.report({ id: revision.id, kind: 'dispatch' });
+  engine.report({ id: revision.id, kind: 'bound', ...binding });
+  await engine.tickIssueEffects();
+  engine.report({ id: revision.id, kind: 'blocked', reason: 'agent-blocked' });
+  await engine.tickIssueEffects();
+  assert.deepEqual(observed().slice(-3), ['inReview', 'todo', 'inProgress']);
+  intake(engine, 'issue_comment', comment(102, '@my-devbot revise Try again.', 100, true), 'status-rerun');
+  await engine.tick();
+  quickReady(engine, (await engine.next())!);
+  await engine.tick();
+  await engine.tickIssueEffects();
+  assert.deepEqual(gh.statuses.at(-1), [repo.name, 7, 'inReview']);
+  assert.equal(gh.pullMap.size, 1);
+  assert.equal(gh.issues.get(7), true);
+});
+
+test('status retries survive restart; an old in-flight read cannot regress review or block publication', async (t) => {
+  const database = path.join(temp('statuses', t), 'gateway.sqlite');
+  let store = new Store(database);
+  t.after(() => store.close());
+  const gh = new FakeGitHub();
+  const time = clock();
+  const notes: string[] = [];
+  const create = () => new Engine(store, config, gh, time.now, (message) => notes.push(message));
+  let engine = create();
+  const original = gh.setIssueStatus.bind(gh);
+  let attempts = 0;
+  gh.setIssueStatus = async () => { attempts++; throw new GitHubError(429, 40_000); };
+  intake(engine, 'issues', tag(), 'status-restart');
+  await engine.tick();
+  await engine.tickIssueEffects();
+  store.close();
+  store = new Store(database);
+  engine = create();
+  time.progress(39_999);
+  await engine.tickIssueEffects();
+  assert.equal(attempts, 1);
+  assert.match(notes.join(), /HTTP 429/);
+  time.progress(1);
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  gh.setIssueStatus = async (...args) => {
+    if (args[2] === 'todo') {
+      reading.resolve();
+      await release.promise;
+    }
+    return original(...args);
+  };
+  const delayed = engine.tickIssueEffects();
+  await reading.promise;
+  quickReady(engine, (await engine.next())!);
+  await engine.tick();
+  assert.equal(store.get(key)?.stage, 'published');
+  await engine.tickIssueEffects(); // The effects lane is still busy; the main queue was not blocked.
+  release.resolve();
+  await delayed;
+  assert.deepEqual(gh.statuses, []);
+  store.close();
+  store = new Store(database);
+  engine = create();
+  await engine.tickIssueEffects();
+  assert.deepEqual(gh.statuses, [[repo.name, 7, 'inReview']]);
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM issue_status').get()?.n, 1);
+});
+
+test('default and staging issues close only for an authorized, verified merge and never on replay', async (t) => {
+  for (const base of ['main', 'staging']) await t.test(base, async (t) => {
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const gh = new FakeGitHub();
+    gh.refs.set('staging', rootSha);
+    const time = clock();
+    const scoped = { ...config, repositories: [{ ...repo, actors: ['maintainer'], ...(base === 'staging' ? { baseBranch: base } : {}) }] };
+    const engine = new Engine(store, scoped, gh, time.now);
+    intake(engine, 'issues', tag(), 'merge-start');
+    await engine.tick();
+    quickReady(engine, (await engine.next())!);
+    await engine.tick();
+    assert.equal(gh.issues.get(7), true);
+    const { server, at } = await listening(engine);
+    t.after(() => server.close());
+    const hook = async (payload: ReturnType<typeof mergedHook>, delivery: string, signature?: string) => {
+      const body = JSON.stringify(payload);
+      return fetch(`${at}/github/webhook`, { method: 'POST', body, headers: {
+        'x-hub-signature-256': signature ?? `sha256=${createHmac('sha256', signedSecret).update(body).digest('hex')}`,
+        'x-github-event': 'pull_request', 'x-github-delivery': delivery,
+      } });
+    };
+    const exact = { ...gh.pullMap.get(100)!, merged: true, open: false };
+    const valid = mergedHook(exact);
+    assert.equal((await hook(valid, 'forged', `sha256=${'0'.repeat(64)}`)).status, 401);
+    assert.deepEqual(await (await hook(mergedHook({ ...exact, merged: false }), 'unmerged')).json(), { status: 'ignored' });
+    assert.deepEqual(await (await hook(mergedHook({ ...exact, headRepoId: 46 }), 'fork')).json(), { status: 'ignored' });
+    assert.deepEqual(await (await hook({ ...valid, installation: { id: 999 } }, 'wrong-app')).json(), { status: 'ignored' });
+    for (const wrong of [{ number: 999 }, { base: 'wrong-base' }, { head: stageSha }]) {
+      await hook(mergedHook({ ...exact, ...wrong }), `wrong-${Object.keys(wrong)[0]}`);
+      await engine.tick();
+      await engine.tickIssueEffects();
+      assert.equal(gh.issues.get(7), true);
+    }
+    // Even a correctly signed trigger alone cannot authorize a close.
+    const invalids = [{ merged: false }, { base: 'wrong-base' }, { headRepoId: 46 },
+      { body: 'Closes #7\nCloses #8' }, { author: 'somebody' }, { head: stageSha }, { number: 999 }];
+    for (const [n, invalid] of invalids.entries()) {
+      gh.pullMap.set(100, { ...exact, ...invalid });
+      await hook(valid, `auth-wrong-${n}`);
+      await engine.tick();
+      await engine.tickIssueEffects();
+      assert.equal(gh.issues.get(7), true);
+    }
+    gh.pullMap.set(100, exact);
+    gh.refs.delete(exact.branch); // Valid merge with GitHub's deleted head branch.
+    const otherRoute = new Engine(store, { ...scoped, repositories: [{ ...scoped.repositories[0], route: 'stale' }] }, gh, time.now);
+    assert.deepEqual(await (await hook(valid, 'real')).json(), { status: 'accepted' });
+    await otherRoute.tick();
+    await otherRoute.tickIssueEffects();
+    assert.equal(gh.issues.get(7), true);
+    await engine.tick();
+    await engine.tickIssueEffects();
+    assert.equal(gh.issues.get(7), false);
+    assert.equal(gh.issues.get(8), true);
+    gh.issues.set(7, true); // A human reopening after completion must not trigger another close.
+    assert.deepEqual(await (await hook(valid, 'real')).json(), { status: 'duplicate' });
+    await hook(valid, 'semantic-replay');
+    await engine.tick();
+    await engine.tickIssueEffects();
+    assert.equal(gh.issues.get(7), true);
+    assert.equal(gh.writes.filter((x) => x === 'close-7').length, 1);
+  });
+});
+
+test('rapid merge during ambiguous creation is reconciled, and transient closure retries after restart', async (t) => {
+  const database = path.join(temp('rapid-merge', t), 'gateway.sqlite');
+  let store = new Store(database);
+  t.after(() => store.close());
+  const gh = new FakeGitHub();
+  const time = clock();
+  const make = () => new Engine(store, config, gh, time.now, () => {});
+  let engine = make();
+  const create = gh.createPull.bind(gh);
+  gh.createPull = async (...args) => {
+    await create(...args);
+    const p = gh.pullMap.get(100)!;
+    gh.pullMap.set(100, { ...p, open: false, merged: true });
+    gh.refs.delete(p.branch);
+    throw new Error('response lost');
+  };
+  intake(engine, 'issues', tag(), 'fast-merge');
+  await engine.tick();
+  quickReady(engine, (await engine.next())!);
+  await engine.tick();
+  assert.equal(store.get(key)?.pull, null);
+  time.progress();
+  await engine.tick();
+  assert.equal(store.get(key)?.stage, 'published');
+  assert.equal(store.get(key)?.pull, 100);
+  gh.closeError = true;
+  await engine.tickIssueEffects();
+  assert.deepEqual(gh.statuses, [], 'do not write an open status after finding a merge');
+  assert.equal(gh.issues.get(7), true);
+  store.close();
+  store = new Store(database);
+  engine = make();
+  gh.closeError = false;
+  time.progress();
+  await engine.tickIssueEffects();
+  assert.equal(gh.issues.get(7), false);
+  assert.equal(gh.writes.filter((w) => w === 'create-pull').length, 1);
+});
+
+test('a merge cancels an in-flight review intent before its mutation and serializes closing', async (t) => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const gh = new FakeGitHub();
+  const engine = new Engine(store, config, gh, clock().now);
+  intake(engine, 'issues', tag(), 'merge-order');
+  await engine.tick();
+  quickReady(engine, (await engine.next())!);
+  await engine.tick();
+  const read = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const write = gh.setIssueStatus.bind(gh);
+  gh.setIssueStatus = async (...args) => {
+    assert.equal(args[2], 'inReview');
+    read.resolve();
+    await release.promise;
+    return write(...args);
+  };
+  const status = engine.tickIssueEffects();
+  await read.promise;
+  const merged = { ...gh.pullMap.get(100)!, open: false, merged: true };
+  gh.pullMap.set(100, merged);
+  assert.equal(intake(engine, 'pull_request', mergedHook(merged), 'merged-while-checking-status'), 'accepted');
+  await engine.tick();
+  await engine.tickIssueEffects();
+  assert.equal(gh.issues.get(7), true, 'do not close while a status request could still write');
+  release.resolve();
+  await status;
+  await engine.tickIssueEffects();
+  await engine.tickIssueEffects();
+  assert.equal(gh.issues.get(7), false);
+  assert.deepEqual(gh.statuses, []);
+});
+
+test('native status wire uses exact documented names, existing scope, and never knowingly reopens', async () => {
+  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  let before: unknown = { number: 7, state: 'open', status: null };
+  let after: unknown;
+  const patch: unknown[] = [];
+  let current = true;
+  let afterRead: (() => void) | undefined;
+  let tokenCalls = 0;
+  const fetcher: typeof fetch = async (input, init) => {
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get('x-github-api-version'), '2026-03-10');
+    if (String(input).endsWith('/installations/123/access_tokens')) {
+      tokenCalls++;
+      assert.equal(init?.method, 'POST');
+      assert.deepEqual(JSON.parse(String(init?.body)), { repository_ids: [45], permissions: {
+        contents: 'write', issues: 'write', pull_requests: 'write',
+      } });
+      return Response.json({ token: 'fake-issue-token', expires_at: new Date(Date.now() + 3_600_000).toISOString() });
+    }
+    assert.equal(input, 'https://api.github.com/repos/orion/rocket/issues/7');
+    assert.equal(headers.get('authorization'), 'Bearer fake-issue-token');
+    if (init?.method === 'GET') {
+      afterRead?.();
+      return Response.json(before);
+    }
+    assert.equal(init?.method, 'PATCH');
+    patch.push(JSON.parse(String(init?.body)));
+    return Response.json(after);
+  };
+  const app = new GitHubApp(config.appId, privateKey, config.botLogin, fetcher);
+  const isCurrent = () => current;
+  for (const [stage, name, category] of [['todo', 'Todo', 'planned'], ['inProgress', 'In progress', 'started'],
+    ['inReview', 'In review', 'started']] as const) {
+    after = { number: 7, state: 'open', status: { id: 515, name, category } };
+    assert.equal(await app.setIssueStatus(repo, 7, stage, isCurrent), 'applied');
+    assert.deepEqual(patch.at(-1), { status: name });
+  }
+  after = { number: 7, state: 'open' };
+  assert.equal(await app.setIssueStatus(repo, 7, 'todo', isCurrent), 'preview-unavailable');
+  after = { number: 7, state: 'open', status: { id: 50, name: 'Todo', category: 'started' } };
+  await assert.rejects(app.setIssueStatus(repo, 7, 'todo', isCurrent), new IssueStatusError('status-not-applied'));
+  const prior = patch.length;
+  before = { number: 7, state: 'open', status: { id: 51, name: 'Todo', category: 'planned' } };
+  assert.equal(await app.setIssueStatus(repo, 7, 'todo', isCurrent), 'applied');
+  before = { number: 7, state: 'closed' };
+  assert.equal(await app.setIssueStatus(repo, 7, 'todo', isCurrent), 'closed');
+  before = { number: 7, state: 'open', pull_request: {} };
+  await assert.rejects(app.setIssueStatus(repo, 7, 'todo', isCurrent), new IssueStatusError('issue-unavailable'));
+  before = { number: 7, state: 'open' };
+  afterRead = () => { current = false; };
+  assert.equal(await app.setIssueStatus(repo, 7, 'todo', isCurrent), 'superseded');
+  assert.equal(patch.length, prior);
+  after = { number: 7, state: 'closed', status: { id: 52, name: 'Done', category: 'completed' } };
+  await app.closeIssue(repo, 7);
+  assert.deepEqual(patch.at(-1), { state: 'closed', state_reason: 'completed' });
+  assert.equal(tokenCalls, 1);
+});
+
+test('agent failure comments are actionable and redact malformed causes, with no PR', async (t) => {
+  for (const [name, reason, message] of [
+    ['typed', { cause: 'typecheck-failed' }, 'Type checks failed.'],
+    ['legacy', {}, 'reported a blocker without a recognized cause'],
+    ['malformed', { cause: '/home/private/key TOKEN=do_not_show' }, 'did not return a current, recognized outcome'],
+    ['permission', { cause: 'tool-permission' }, 'cannot approve it from GitHub'],
+  ] as const) await t.test(name, async (t) => {
+    const gh = new FakeGitHub();
+    const time = clock();
+    const store = new Store(':memory:');
+    t.after(() => store.close());
+    const engine = new Engine(store, config, gh, time.now);
+    const dir = temp('failure-comment', t);
+    const gateway: Gateway = {
+      next: () => engine.next(),
+      async report(value) { assert.equal(engine.report(value), 'accepted'); return 'accepted'; },
+    };
+    intake(engine, 'issues', tag(), 'report-failure');
+    await engine.tick();
+    const id = store.get(key)!.job.id;
+    const runner = new Runner(new FileJournal(dir), gateway, {
+      async start() { return { sessionId: 'ses_test', directory: '/tree' }; },
+      async send() { throw Error('unused'); },
+      async status() { return { status: 'idle' }; },
+      async lastReply() { return { reply: `DEVBOT_OUTCOME ${JSON.stringify({ turn: id, state: 'blocked', ...reason })}` }; },
+    }, {
+      async prepare() { return '/tree'; },
+      async collectChanges() { assert.fail('a blocked outcome must never capture or publish a diff'); },
+    }, { agent: 'devbot-builder', model: 'test/model', turnMinutes: 45 }, time.now);
+    await runner.tick();
+    time.progress(31_000);
+    await runner.tick();
+    for (let i = 0; i < 4; i++) await engine.tick();
+    const comments = [...gh.comments.values()];
+    assert.equal(comments.filter((s) => s.includes(message)).length, 1);
+    assert.ok(comments.every((s) => !/TOKEN|\/home\/private|\bpassed\b/i.test(s)));
+    assert.equal(store.get(key)?.stage, 'blocked');
+    assert.equal(gh.pullMap.size, 0);
+    assert.equal(gh.issues.get(7), true);
+  });
+});
+
+test('gateway intake failure is durable and comments only on an authenticated, authorized issue', async (t) => {
+  const db = path.join(temp('intake-failure', t), 'state.sqlite');
+  let store = new Store(db);
+  t.after(() => store.close());
+  const gh = new FakeGitHub();
+  const time = clock();
+  const notes: string[] = [];
+  const make = () => new Engine(store, config, gh, time.now, (message) => notes.push(message));
+  let engine = make();
+  gh.defaultBranch = async () => { throw new GitHubError(403); };
+  const permission = gh.permission.bind(gh);
+  gh.permission = async (repo, actor) => {
+    if (actor === 'unknown') throw Error('private /path raw exception');
+    return permission(repo, actor);
+  };
+  gh.commentError = true;
+  intake(engine, 'issues', tag(), 'authorized');
+  intake(engine, 'issues', tag(8, human('unknown')), 'unconfirmed');
+  intake(engine, 'issues', tag(9, human('writer')), 'unauthorized');
+  for (let i = 0; i < 20; i++) { await engine.tick(); time.progress(); }
+  assert.deepEqual([...gh.comments.values()], []);
+  store.close();
+  store = new Store(db);
+  engine = make();
+  gh.commentError = false;
+  await engine.tick();
+  assert.equal(gh.comments.size, 1);
+  assert.match([...gh.comments.values()][0], /stopped retrying.*GitHub denied.*Reapply/);
+  assert.deepEqual(gh.writes, ['notice-7']);
+  assert.equal(store.get(key), undefined);
+  assert.ok(notes.every((s) => !s.includes('/path')));
 });

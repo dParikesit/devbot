@@ -41,7 +41,7 @@ test('GitHub HTTPS, SSH and SCP-style origin URLs are normalized, and other orig
   ]) assert.equal(normalizeOrigin(bad), null);
 });
 
-test('real Git worktree uses the mapped clone and pinned staging commit, leaves the checkout untouched, and validates exact files', async (t) => {
+test('real Git worktree publishes exact allowed changes without a validator and preserves the checkout', async (t) => {
   const root = temp('worktree', t);
   const source = path.join(root, 'clone-with-unrelated-name');
   const data = path.join(root, 'state');
@@ -69,10 +69,7 @@ test('real Git worktree uses the mapped clone and pinned staging commit, leaves 
   g(['remote', 'add', 'origin', 'git@github.com:Other/Rocket.git']);
   writeFileSync(path.join(source, 'result.txt'), 'maintainer edits left untouched\n');
   const mapping = { 'orion/rocket': { name: repo.name, route: repo.route,
-    local: source, worktreeRoot: 'fixture', sshIdentity: 'deploy-key', validator: 'node' } } as const;
-  const validator = path.join(root, 'validate');
-  writeFileSync(validator, '#!/bin/sh -eu\ntest ! -e "$1/.git"\ntest "$(cat "$1/result.txt")" = "verified"\ntest -z "${GITHUB_TOKEN:-}"\n',
-    { mode: 0o700 });
+    local: source, worktreeRoot: 'fixture', sshIdentity: 'deploy-key' } } as const;
   const gh = new FakeGitHub();
   gh.refs.set('staging', intakePin);
   const store = new Store(':memory:');
@@ -102,7 +99,7 @@ test('real Git worktree uses the mapped clone and pinned staging commit, leaves 
     assert.match(refspec, /^\+refs\/heads\/(?:staging|devbot\/issue-7):refs\/devbot\/fetched\/7$/);
     if (!fetchedTip) throw Error('remote branch missing');
     g(['update-ref', 'refs/devbot/fetched/7', refspec.includes('/staging:') ? fetchedTip : published]);
-  }, validator);
+  });
   await assert.rejects(work.prepare(job), new WorkError('worktree-unavailable'));
   assert.equal(fetches, 0);
   g(['remote', 'set-url', 'origin', 'ssh://git@github.com/Orion/Rocket.git']);
@@ -128,11 +125,9 @@ test('real Git worktree uses the mapped clone and pinned staging commit, leaves 
   assert.equal(g(['status', '--porcelain']), status);
   assert.equal(readFileSync(path.join(source, 'result.txt'), 'utf8'), 'maintainer edits left untouched\n');
   assert.equal(readFileSync(path.join(worktree, 'result.txt'), 'utf8'), 'staging at first offer\n');
-  await assert.rejects(work.verifyAndValidate(job, worktree), new WorkError('no-changes'));
-  writeFileSync(path.join(worktree, 'result.txt'), 'wrong\n');
-  await assert.rejects(work.verifyAndValidate(job, worktree), new WorkError('validation-failed'));
+  await assert.rejects(work.collectChanges(job, worktree), new WorkError('no-changes'));
   writeFileSync(path.join(worktree, 'result.txt'), 'verified\n');
-  const changes = await work.verifyAndValidate(job, worktree);
+  const changes = await work.collectChanges(job, worktree);
   assert.deepEqual(changes, [
     { path: 'result.txt', contents: Buffer.from('verified\n').toString('base64') },
   ]);
@@ -148,10 +143,10 @@ test('real Git worktree uses the mapped clone and pinned staging commit, leaves 
   const revise: Job = { ...job, id: randomUUID(), kind: 'revise', expected: published, pull: 100, session: 'ses_owned', worktree };
   assert.equal(await work.prepare(revise), worktree);
   assert.equal(fetches, 4);
-  await assert.rejects(work.verifyAndValidate(revise, worktree), new WorkError('no-changes'));
+  await assert.rejects(work.collectChanges(revise, worktree), new WorkError('no-changes'));
   mkdirSync(path.join(worktree, '.github'));
   writeFileSync(path.join(worktree, '.github', 'automation.yml'), 'unsafe');
-  await assert.rejects(work.verifyAndValidate(job, worktree), new WorkError('unsafe-changes'));
+  await assert.rejects(work.collectChanges(job, worktree), new WorkError('unsafe-changes'));
 });
 
 test('strict outcome parser rejects old nonce, extra text, unbounded findings and links', () => {
@@ -163,23 +158,6 @@ test('strict outcome parser rejects old nonce, extra text, unbounded findings an
     const line = 'DEVBOT_OUTCOME ' + JSON.stringify({ turn: job.id, state: 'question', question });
     assert.equal(readOutcome(line, job.id), null);
   }
-});
-
-test('the fixed-path host validator example runs a named fixture suite and fails on missing or failing tests', (t) => {
-  const snapshot = temp('validator-example', t);
-  const acceptance = path.join(snapshot, 'test/acceptance.test.mjs');
-  const validate = () => execFileSync('/bin/sh', [path.resolve('deploy/devbot-validate-node-host'), snapshot], {
-    env: { PATH: `${path.dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin` }, stdio: 'pipe',
-  });
-  assert.throws(validate);
-  mkdirSync(path.dirname(acceptance));
-  writeFileSync(acceptance, `import { test } from 'node:test';
-import assert from 'node:assert/strict';
-test('synthetic acceptance', () => assert.equal(process.env.CI, 'true'));
-`);
-  assert.match(validate().toString(), /pass 1\b/);
-  writeFileSync(acceptance, "import { test } from 'node:test'; test('synthetic failure', () => { throw Error('fail'); });");
-  assert.throws(validate);
 });
 
 test('real 2.8.1 SDK wire keeps explicit selectors, omits only the default agent, and never replays an unconfirmed start', async (t) => {
@@ -230,7 +208,7 @@ test('real 2.8.1 SDK wire keeps explicit selectors, omits only the default agent
     };
     const work = {
       async prepare() { return worktree; },
-      async verifyAndValidate(): Promise<never> { assert.fail('a session ID alone cannot authorize validation'); },
+      async collectChanges(): Promise<never> { assert.fail('a session ID alone cannot authorize change collection'); },
     };
     const journal = new FileJournal(temp('sdk-selection', t), scope);
     let now = Date.now();
@@ -280,7 +258,7 @@ test('restart after ambiguous SDK start never creates a second session; unrelate
   };
   const work = {
     async prepare() { return '/local/worktree'; },
-    async verifyAndValidate(): Promise<never> { throw Error('must not validate'); },
+    async collectChanges(): Promise<never> { throw Error('must not collect changes'); },
   };
   let runner = new Runner(new FileJournal(dir, scope), gateway, host, work, settings, () => at);
   await runner.tick();
@@ -297,7 +275,7 @@ test('restart after ambiguous SDK start never creates a second session; unrelate
   assert.deepEqual(reports, [{ kind: 'blocked', id: job.id, reason: 'host-start-uncertain' }]);
 });
 
-test('a correlated callback is durably recorded, but a permission wait never validates or answers', async (t) => {
+test('a correlated callback is durably recorded, but a permission wait never captures changes or answers', async (t) => {
   const dir = temp('service-event', t);
   const job = makeJob();
   const at = Date.now();
@@ -314,7 +292,7 @@ test('a correlated callback is durably recorded, but a permission wait never val
     async status() { return { status: 'waiting' as const }; },
     async lastReply() { return { reply: resultLine(job, 'ready') }; },
   };
-  const work = { async prepare() { return '/local/worktree'; }, async verifyAndValidate(): Promise<never> { throw Error('must not validate'); } };
+  const work = { async prepare() { return '/local/worktree'; }, async collectChanges(): Promise<never> { throw Error('must not collect changes'); } };
   let runner = new Runner(journal, gateway, host, work, settings, () => at);
   await runner.tick();
   runner.observe({ v: 1, requestId: 'r1',

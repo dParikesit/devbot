@@ -6,8 +6,20 @@ import type { Repository } from './config.ts';
 
 export type Pull = {
   number: number; open: boolean; merged: boolean; branch: string; base: string;
-  headRepo: string; baseRepo: string; head: string; body: string; author: string;
+  headRepo: string; baseRepo: string; headRepoId: number | null; baseRepoId: number | null;
+  head: string; body: string; author: string;
 };
+
+const issueStatuses = {
+  todo: { name: 'Todo', category: 'planned' },
+  inProgress: { name: 'In progress', category: 'started' },
+  inReview: { name: 'In review', category: 'started' },
+} as const;
+export type IssueStatus = keyof typeof issueStatuses;
+export type IssueStatusResult = 'applied' | 'superseded' | 'closed' | 'preview-unavailable';
+type IssueResponse = { number: number; state: string; pull_request?: unknown; status?: {
+  id?: number; name?: string; category?: string;
+} | null };
 
 export interface GitHub {
   permission(repo: Repository, actor: string): Promise<{ write: boolean; maintain: boolean }>;
@@ -23,11 +35,15 @@ export interface GitHub {
   createPull(repo: Repository, branch: string, base: string, title: string, body: string): Promise<void>;
   comment(repo: Repository, issue: number, marker: string, message: string, since: number): Promise<void>;
   closeIssue(repo: Repository, issue: number): Promise<void>;
+  setIssueStatus(repo: Repository, issue: number, status: IssueStatus, current: () => boolean): Promise<IssueStatusResult>;
 }
 
 // Never include the remote response, URLs, request headers or model text in errors/logs.
 export class GitHubError extends Error {
-  constructor(readonly status: number) { super(`GitHub request failed (${status})`); }
+  constructor(readonly status: number, readonly retryAfter = 0) { super(`GitHub request failed (${status})`); }
+}
+export class IssueStatusError extends Error {
+  constructor(readonly code: 'issue-unavailable' | 'status-not-applied') { super(code); }
 }
 
 export function appJwt(appId: number, key: KeyObject, now = Date.now()): string {
@@ -45,15 +61,19 @@ const blobSha = (encoded: string) => {
 type PullResponse = {
   number: number; state: string; merged?: boolean; merged_at?: string | null;
   body: string | null; user?: { login?: string };
-  head: { ref: string; repo: { full_name: string } | null; sha: string };
-  base: { ref: string; repo: { full_name: string } | null };
+  head: { ref: string; repo: { id: number; full_name: string } | null; sha: string };
+  base: { ref: string; repo: { id: number; full_name: string } | null };
 };
 
 function normalizePull(p: PullResponse): Pull {
+  if (p.state !== 'open' && p.state !== 'closed') throw new GitHubError(502);
   return {
-    number: positiveId.parse(p.number), open: p.state === 'open', merged: !!p.merged || !!p.merged_at,
+    number: positiveId.parse(p.number), open: p.state === 'open',
+    merged: p.merged === true || (p.merged === undefined && typeof p.merged_at === 'string' && Number.isFinite(Date.parse(p.merged_at))),
     branch: p.head.ref, base: p.base.ref, headRepo: p.head.repo?.full_name.toLowerCase() ?? '',
     baseRepo: p.base.repo?.full_name.toLowerCase() ?? '', head: sha.parse(p.head.sha),
+    headRepoId: p.head.repo ? positiveId.parse(p.head.repo.id) : null,
+    baseRepoId: p.base.repo ? positiveId.parse(p.base.repo.id) : null,
     body: p.body ?? '', author: p.user?.login?.toLowerCase() ?? '',
   };
 }
@@ -80,7 +100,10 @@ export class GitHubApp implements GitHub {
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       if (missing && response.status === 404) return null as T;
-      throw new GitHubError(response.status);
+      const after = Number(response.headers.get('retry-after')) * 1_000;
+      const reset = response.headers.get('x-ratelimit-remaining') === '0'
+        ? Number(response.headers.get('x-ratelimit-reset')) * 1_000 - Date.now() : 0;
+      throw new GitHubError(response.status, Math.min(3_600_000, Math.max(0, after || 0, reset || 0)));
     }
     if (response.status === 204) return null as T;
     return await response.json() as T;
@@ -120,10 +143,11 @@ export class GitHubApp implements GitHub {
   }
 
   async issue(repo: Repository, issue: number) {
-    const i = await this.repo<{ state: string; labels: { name: string }[]; pull_request?: unknown } | null>(
+    const i = await this.repo<(IssueResponse & { labels: { name: string }[] }) | null>(
       repo, `/issues/${issue}`, 'GET', undefined, true,
     );
-    return i && !i.pull_request ? { open: i.state === 'open', labels: i.labels.map((l) => l.name) } : null;
+    return i && i.number === issue && !i.pull_request && (i.state === 'open' || i.state === 'closed')
+      ? { open: i.state === 'open', labels: i.labels.map((l) => l.name) } : null;
   }
 
   async defaultBranch(repo: Repository): Promise<string> {
@@ -166,12 +190,14 @@ export class GitHubApp implements GitHub {
       },
     };
     try {
-      const r = await this.request<{ data?: { createCommitOnBranch?: { commit?: { oid?: string } } }; errors?: unknown[] }>(
+      const r = await this.request<{ data?: { createCommitOnBranch?: { commit?: { oid?: string } } }; errors?: { type?: string }[] }>(
         '/graphql', await this.token(repo), 'POST', {
           query: 'mutation($input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$input){commit{oid}}}',
           variables: { input },
         },
       );
+      if (r.errors?.some((error) => error?.type === 'RATE_LIMITED')) throw new GitHubError(429, 60_000);
+      if (r.errors?.some((error) => error?.type === 'FORBIDDEN' || error?.type === 'UNAUTHORIZED')) throw new GitHubError(403);
       if (r.errors?.length || !sha.safeParse(r.data?.createCommitOnBranch?.commit?.oid).success) throw new GitHubError(409);
     } catch (error) {
       if (error instanceof GitHubError && error.status === 401) this.tokens.delete(repo.id);
@@ -227,6 +253,37 @@ export class GitHubApp implements GitHub {
     throw new GitHubError(409);
   }
   async closeIssue(repo: Repository, issue: number) {
-    await this.repo(repo, `/issues/${issue}`, 'PATCH', { state: 'closed', state_reason: 'completed' });
+    const result = await this.repo<IssueResponse>(repo, `/issues/${issue}`, 'PATCH', { state: 'closed', state_reason: 'completed' });
+    if (result?.number !== issue || result.pull_request || result.state !== 'closed') throw new GitHubError(502);
+  }
+
+  async setIssueStatus(repo: Repository, issue: number, status: IssueStatus, current: () => boolean): Promise<IssueStatusResult> {
+    const path = `/repos/${repo.name}/issues/${issue}`;
+    const desired = issueStatuses[status];
+    const matches = (result: IssueResponse) => positiveId.safeParse(result.status?.id).success
+      && result.status?.name === desired.name && result.status.category === desired.category;
+    const identity = (result: IssueResponse | null): result is IssueResponse => !!result && result.number === issue && !result.pull_request;
+    try {
+      const token = await this.token(repo);
+      if (!current()) return 'superseded';
+      const before = await this.request<IssueResponse | null>(path, token, 'GET', undefined, true);
+      if (!identity(before)) throw new IssueStatusError('issue-unavailable');
+      if (before.state === 'closed') return 'closed';
+      if (before.state !== 'open') throw new IssueStatusError('issue-unavailable');
+      if (matches(before)) return 'applied';
+      if (!current()) return 'superseded';
+      // GitHub documents conditional GET, but not an issue PATCH that prevents reopening during a concurrent human close.
+      // Use the same token as the fresh read and don't yield between the current-intent check and sending the patch.
+      const after = await this.request<IssueResponse>(path, token, 'PATCH', { status: desired.name });
+      if (!identity(after)) throw new IssueStatusError('status-not-applied');
+      if (after.state === 'closed') return 'closed';
+      if (after.state !== 'open') throw new IssueStatusError('status-not-applied');
+      if (after.status == null) return 'preview-unavailable';
+      if (!matches(after)) throw new IssueStatusError('status-not-applied');
+      return 'applied';
+    } catch (error) {
+      if (error instanceof GitHubError && error.status === 401) this.tokens.delete(repo.id);
+      throw error;
+    }
   }
 }

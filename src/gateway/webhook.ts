@@ -1,13 +1,14 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { boundedText, login, positiveId, repoName } from '../common.ts';
+import { baseBranch, boundedText, login, positiveId, repoName, sha } from '../common.ts';
 import type { GatewayConfig } from './config.ts';
 
 export type Intake = {
-  key: string; repo: string; repoId: number; installation: number; route: string; actor: string; number: number;
+  key: string; repo: string; repoId: number; installation: number; route: string; number: number;
 } & (
-  { kind: 'start'; title: string; text: string }
-  | { kind: 'command'; thread: 'issue' | 'pull'; mode: 'answer' | 'revise' | 'retry'; text: string; turn: string | null }
+  { kind: 'start'; actor: string; title: string; text: string }
+  | { kind: 'command'; actor: string; thread: 'issue' | 'pull'; mode: 'answer' | 'revise' | 'retry'; text: string; turn: string | null }
+  | { kind: 'merge'; branch: string; base: string; head: string }
 );
 
 export function verifyWebhook(raw: Buffer, signature: string | undefined, secret: string): boolean {
@@ -15,11 +16,19 @@ export function verifyWebhook(raw: Buffer, signature: string | undefined, secret
   return timingSafeEqual(Buffer.from(signature.slice(7), 'hex'), createHmac('sha256', secret).update(raw).digest());
 }
 
+const repoIdentity = z.object({ full_name: repoName, id: positiveId });
 const envelope = z.object({
   action: z.string(),
-  repository: z.object({ full_name: repoName, id: positiveId }),
+  repository: repoIdentity,
   installation: z.object({ id: positiveId }),
-  sender: z.object({ login, type: z.literal('User') }),
+});
+const humanSender = z.object({ sender: z.object({ login, type: z.literal('User') }) });
+const mergeEvent = z.object({
+  number: positiveId,
+  pull_request: z.object({ number: positiveId, state: z.literal('closed'), merged: z.literal(true),
+    head: z.object({ ref: z.string().regex(/^devbot\/issue-[1-9][0-9]{0,15}$/), repo: repoIdentity, sha }),
+    base: z.object({ ref: baseBranch, repo: repoIdentity }),
+  }),
 });
 const thread = z.object({ number: positiveId, pull_request: z.object({}).optional() });
 const label = z.object({
@@ -46,11 +55,24 @@ function readCommand(text: string, bot: string) {
 export function takeEvent(event: string | undefined, payload: unknown, config: GatewayConfig, delivery: string): Intake | null {
   const parsed = envelope.safeParse(payload);
   if (!parsed.success) return null;
-  const { sender, repository, installation, action } = parsed.data;
+  const { repository, installation, action } = parsed.data;
   const repo = config.repositories.find((r) => r.name === repository.full_name && r.id === repository.id && r.installation === installation.id);
-  const actor = sender.login.toLowerCase();
-  if (!repo || (repo.actors && !repo.actors.includes(actor))) return null;
-  const base = { repo: repo.name, repoId: repo.id, installation: repo.installation, route: repo.route, actor };
+  if (!repo) return null;
+  const binding = { repo: repo.name, repoId: repo.id, installation: repo.installation, route: repo.route };
+  if (event === 'pull_request' && action === 'closed') {
+    const merge = mergeEvent.safeParse(payload);
+    if (!merge.success) return null;
+    const { number, pull_request: pr } = merge.data;
+    if (pr.number !== number || [pr.head, pr.base].some((ref) =>
+      ref.repo.id !== repo.id || ref.repo.full_name !== repo.name)) return null;
+    // Merge queues and other GitHub automation may be the sender; this is just a signal to verify with GitHub.
+    return { ...binding, key: `delivery:${delivery}`, kind: 'merge', number, branch: pr.head.ref, base: pr.base.ref, head: pr.head.sha };
+  }
+  const sender = humanSender.safeParse(payload);
+  if (!sender.success) return null;
+  const actor = sender.data.sender.login.toLowerCase();
+  if (repo.actors && !repo.actors.includes(actor)) return null;
+  const base = { ...binding, actor };
   if (event === 'issues' && action === 'labeled') {
     const tagged = label.safeParse(payload);
     if (!tagged.success || tagged.data.issue.pull_request || tagged.data.label.name !== repo.label) return null;

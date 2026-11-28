@@ -51,12 +51,11 @@ export const mappingFields = {
     && !v.endsWith('/') && !/[\x00-\x1f\x7f\\]/.test(v)),
   worktreeRoot: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/).default('default'),
   sshIdentity: z.enum(['none', 'deploy-key']).default('none'),
-  validator: z.literal('node').default('node'),
 };
 const workerRepo = z.strictObject({ ...mappingFields, name: repoName, route: revision });
 export type MappedRepo = z.infer<typeof workerRepo>;
 export const workerSnapshot = z.strictObject({
-  version: z.literal(1), instance: instanceId, revision, ...runtimeFields,
+  version: z.literal(2), instance: instanceId, revision, ...runtimeFields,
   repositories: z.array(workerRepo).max(50)
     .refine((repos) => new Set(repos.map((r) => r.name)).size === repos.length
       && new Set(repos.map((r) => r.route)).size === repos.length),

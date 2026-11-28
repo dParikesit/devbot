@@ -20,7 +20,7 @@ execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyo
 const gatewayToken = randomBytes(32).toString('base64url');
 const instance = 'openchamber';
 const setSelection = (selection) => {
-  const value = { version: 1, instance, revision: '', ...selection, pollSeconds: 3, turnMinutes: 45, repositories: [] };
+  const value = { version: 2, instance, revision: '', ...selection, pollSeconds: 3, turnMinutes: 45, repositories: [] };
   value.revision = createHash('sha256').update(JSON.stringify(Object.fromEntries(Object.entries(value).sort()))).digest('hex');
   return value;
 };

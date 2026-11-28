@@ -12,7 +12,7 @@
         "entry": "service/main.js",
         "runtime": "host",
         "keepRunning": true,
-        "permissions": { "exec": ["git", "ssh", "/usr/local/libexec/devbot-validate-node"] }
+        "permissions": { "exec": ["git", "ssh"] }
       },
       "sessionControl": { "content": true },
       "sessionEvents": {

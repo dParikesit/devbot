@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, realpath, rm } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { changesSchema, publishablePath, safeTreePath } from '../common.ts';
 import type { BlockReason, Change, Job } from '../common.ts';
@@ -72,11 +71,10 @@ const beneath = (parent: string, child: string) => {
 };
 const shellQuote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 const sshCommand = 'ssh -F /dev/null -o BatchMode=yes -o StrictHostKeyChecking=yes -o ForwardAgent=no -o IdentitiesOnly=yes -o IdentityAgent=none';
-const nodeValidator = '/usr/local/libexec/devbot-validate-node';
 
 export interface Work {
   prepare(job: Job): Promise<string>;
-  verifyAndValidate(job: Job, worktree: string): Promise<Change[]>;
+  collectChanges(job: Job, worktree: string): Promise<Change[]>;
 }
 
 export class GitWork implements Work {
@@ -84,7 +82,6 @@ export class GitWork implements Work {
     private readonly repositories: Record<string, MappedRepo>,
     private readonly dataDir: string,
     private readonly fetchForTest?: (cwd: string, remote: string, refspec: string) => Promise<void>,
-    private readonly validatorPathForTest?: string,
   ) {}
 
   private git(cwd: string, args: string[], extra: NodeJS.ProcessEnv = {}, limit?: number, data?: Buffer) {
@@ -268,47 +265,25 @@ export class GitWork implements Work {
         changed.push([name, fresh ?? null]);
       }
       if (changed.length > 80) return fail('unsafe-changes');
-      const blobMap = includeBlobs && changed.length ? await this.blobs(worktree, [...after.values()].map((e) => e.oid)) : null;
+      const blobMap = includeBlobs ? await this.blobs(worktree, changed.flatMap(([, e]) => e ? [e.oid] : [])) : null;
       const changes = changed.map(([name, entry]) => ({
         path: name, contents: entry ? (blobMap?.get(entry.oid)?.toString('base64') ?? '') : null,
       }));
       if (changes.length && includeBlobs && !changesSchema.safeParse(changes).success) return fail('unsafe-changes');
-      return { changes, after, blobMap, tree: decode(treeOid).trim() };
+      return { changes, tree: decode(treeOid).trim() };
     } finally { await rm(indexDir, { recursive: true, force: true }); }
   }
 
-  async verifyAndValidate(job: Job, worktree: string): Promise<Change[]> {
+  async collectChanges(job: Job, worktree: string): Promise<Change[]> {
     try {
       const c = await this.context(job);
       if (c.worktree !== worktree) return fail('worktree-unavailable');
       await this.assertWorktree(c, job);
       const captured = await this.capture(job, worktree, true);
-      if (!captured.changes.length || !captured.blobMap) return fail('no-changes');
-      const snapshot = await mkdtemp(path.join(this.dataDir, 'snapshot-'));
-      try {
-        for (const [name, entry] of captured.after) {
-          const file = path.join(snapshot, name);
-          const bytes = captured.blobMap.get(entry.oid);
-          if (!bytes) return fail('unsafe-changes');
-          await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-          const handle = await open(file, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-            entry.mode === '100755' ? 0o700 : 0o600);
-          try { await handle.writeFile(bytes); } finally { await handle.close(); }
-        }
-        try {
-          if (!this.validatorPathForTest) {
-            const stat = await lstat(nodeValidator);
-            if (!stat.isFile() || stat.uid !== 0 || (stat.mode & 0o022) || await realpath(nodeValidator) !== nodeValidator) {
-              return fail('validation-failed');
-            }
-          }
-          // Only the LAN-installed executable and a locally generated snapshot path.
-          await run(this.validatorPathForTest ?? nodeValidator, [snapshot], snapshot, scopedEnv(undefined), 256 * 1024, 180_000);
-        } catch { return fail('validation-failed'); }
-      } finally { await rm(snapshot, { recursive: true, force: true }); }
+      if (!captured.changes.length) return fail('no-changes');
       await this.assertWorktree(c, job);
       const after = await this.capture(job, worktree, false);
-      if (after.tree !== captured.tree) return fail('validation-failed');
+      if (after.tree !== captured.tree) return fail('unsafe-changes');
       return captured.changes;
     } catch (error) {
       if (error instanceof WorkError) throw error;
